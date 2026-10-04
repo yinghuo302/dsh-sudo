@@ -1,0 +1,26 @@
+{
+  "name": "dsh-sudo-review",
+  "version": "0.1.0",
+  "description": "Per-command reviewed sudo with a transient, non-session password prompt for DSH 0.1.5-rc3 Web profiles",
+  "type": "module",
+  "main": "index.js",
+  "files": ["index.js", "client.js", "cordis.patch.yml", "README.md"],
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ],
+      "platform": "web"
+    },
+    "bundle": { "patch": "./cordis.patch.yml" }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "4.0.2",
+    "@deepseek-ai/dsh-tools": "0.1.5-rc.3",
+    "@deepseek-ai/dsh-typert-protocol": "0.1.5-rc.3",
+    "@deepseek-ai/dsh-subprocess": "0.1.5-rc.3",
+    "react": "^18.2.0"
+  }
+}
