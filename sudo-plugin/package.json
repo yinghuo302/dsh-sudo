@@ -1,0 +1,26 @@
+{
+  "name": "@local/dsh-sudo-approval",
+  "version": "1.1.3",
+  "private": true,
+  "type": "module",
+  "description": "Manually approved sudo command execution for DeepSeek Harness",
+  "main": "./runtime-v7.js",
+  "exports": { ".": "./runtime-v7.js", "./client": "./client.js" },
+  "files": ["runtime-v7.js", "client.js", "lib/sudo-fixed-crypto.js", "cordis.patch.yml", "README.md"],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.18.4"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  }
+}

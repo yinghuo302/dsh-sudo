@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-sudo-approval
+      name: '@local/dsh-sudo-approval'
+      config: {}
