@@ -3,192 +3,117 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const PACKAGE = '@local/dsh-sudo-approval'
-    const ENTRY = 'dsh-sudo-approval'
-    const FIELD = 'sudoPasswordCiphertext'
-    const PREFIX = 'dsh-sudo-fixed-v1'
-    const FIELD_AAD = 'dsh-sudo-password-ciphertext:v1'
-    const FIXED_AES_KEY_HEX = '69f4690e4c31e3d386d5fc1c4139adf4a6513bbabb3e5e9b4b00d1a170e98fa2'
-    const NS = 'settings.sudoApproval'
-
-    const en = {
-      title: 'Sudo approval',
-      summary: 'Configure the credential used by sudo commands.',
-      password: 'Sudo password',
-      passwordHint: 'The password is encrypted before it is saved and is never shown again.',
-      sudoPath: 'Sudo executable',
-      cwd: 'Default working directory',
-      cwdHint: 'Leave blank to use the profile process working directory.',
-      timeout: 'Command timeout (ms)',
-      saveSettings: 'Save settings',
-      settingsSaved: 'Settings saved.',
-      settingsFailed: 'Settings could not be saved. Check the values and profile permissions.',
-      invalidSettings: 'Use a non-empty executable, an absolute directory path, and a timeout from 1000 to 300000 ms.',
-      savingSettings: 'Saving settings…',
-      save: 'Save password',
-      clear: 'Remove saved password',
-      saving: 'Saving…',
-      readOnly: 'This profile does not allow configuration changes.',
-      emptyPassword: 'Enter a password before saving.',
-      saveFailed: 'The encrypted password could not be saved. Check whether this profile is writable.',
-      saveSuccess: 'Encrypted password saved.',
-      clearSuccess: 'Saved password removed.',
-      clearFailed: 'The saved password could not be removed.'
-    }
-    const zh = {
-      title: 'sudo 审批',
-      summary: '配置 sudo 命令使用的密码。',
-      password: 'sudo 密码',
-      passwordHint: '密码保存前会先加密；保存后不会再次显示。',
-      sudoPath: 'sudo 可执行文件',
-      cwd: '默认工作目录',
-      cwdHint: '留空则使用 profile 进程当前工作目录。',
-      timeout: '命令超时（毫秒）',
-      saveSettings: '保存设置',
-      settingsSaved: '设置已保存。',
-      settingsFailed: '无法保存设置，请检查输入值和 profile 写入权限。',
-      invalidSettings: '请填写可执行文件、绝对目录路径，并将超时设为 1000 到 300000 毫秒。',
-      savingSettings: '正在保存设置…',
-      save: '保存密码',
-      clear: '删除已保存密码',
-      saving: '保存中…',
-      readOnly: '此 profile 不允许修改插件配置。',
-      emptyPassword: '请输入密码后再保存。',
-      saveFailed: '无法保存加密后的密码，请检查当前 profile 是否可写。',
-      saveSuccess: '加密密码已保存。',
-      clearSuccess: '已删除保存的密码。',
-      clearFailed: '无法删除已保存的密码。'
-    }
-    const inputStyle = {
-      boxSizing: 'border-box', width: '100%', minHeight: 36, padding: '8px 10px',
-      color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-base)',
-      border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, font: 'inherit'
-    }
-    function buttonStyle(primary, disabled) {
-      return {
-        minHeight: 34, padding: '7px 12px', borderRadius: 8, font: 'inherit', cursor: disabled ? 'not-allowed' : 'pointer',
-        color: primary ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
-        background: primary ? 'var(--dsw-alias-bg-layer-2)' : 'transparent',
-        border: `1px solid var(--dsw-alias-border-${primary ? 'l2' : 'l1'})`, opacity: disabled ? 0.55 : 1
-      }
-    }
-    function hexBytes(hex) {
-      const bytes = new Uint8Array(hex.length / 2)
-      for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-      return bytes
-    }
-    function base64Url(bytes) {
-      let binary = ''
-      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
-      return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
-    }
-    async function encryptPassword(password) {
-      const cryptoApi = globalThis.crypto
-      if (!cryptoApi?.subtle || !cryptoApi.getRandomValues) throw new Error('Web Crypto unavailable')
-      const key = await cryptoApi.subtle.importKey('raw', hexBytes(FIXED_AES_KEY_HEX), { name: 'AES-GCM' }, false, ['encrypt'])
-      const iv = cryptoApi.getRandomValues(new Uint8Array(12))
-      const ciphertext = await cryptoApi.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(FIELD_AAD), tagLength: 128 }, key, new TextEncoder().encode(password))
-      return `${PREFIX}:${base64Url(iv)}:${base64Url(new Uint8Array(ciphertext))}`
+    const ENDPOINT = '/api/dsh-sudo/secret'
+    const styles = {
+      input: { boxSizing: 'border-box', width: '100%', minHeight: 36, padding: '8px 10px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-base)', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, font: 'inherit' },
+      button: { minHeight: 34, padding: '7px 12px', borderRadius: 8, color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', font: 'inherit' },
     }
 
-    function SudoSettingsPage(props) {
+    function parseArgs(raw) {
+      try { return JSON.parse(typeof raw === 'string' ? raw : '') } catch { return {} }
+    }
+
+    function SudoCallView(props) {
+      const phase = props.phase
+      const block = props.block || {}
+      const callId = props.callId || block.callId
+      const argsRaw = phase === 'result' ? block.call?.argsRaw : phase === 'start' ? block.argsRaw : ''
+      const args = parseArgs(argsRaw)
+      const active = phase === 'start' && typeof callId === 'string'
+      const [stage, setStage] = React.useState(active ? 'checking' : 'closed')
       const [password, setPassword] = React.useState('')
-      const [saving, setSaving] = React.useState(false)
       const [message, setMessage] = React.useState('')
-      const [sudoPath, setSudoPath] = React.useState(props.form?.state?.value?.sudoPath ?? 'sudo')
-      const [cwd, setCwd] = React.useState(props.form?.state?.value?.cwd ?? '')
-      const [timeoutMs, setTimeoutMs] = React.useState(String(props.form?.state?.value?.timeoutMs ?? 120000))
-      const t = props.t
-      const form = props.form
-      const state = form?.state
-      if (props.view === 'summary') return t('summary')
-      const writable = state?.writable === true
-      async function save() {
-        if (!password) { setMessage('emptyPassword'); return }
-        if (!form || !writable || state.revision === undefined) { setMessage('readOnly'); return }
-        setSaving(true); setMessage('')
+      const [busy, setBusy] = React.useState(false)
+
+      React.useEffect(() => {
+        if (!active || !callId) {
+          setStage('closed')
+          setPassword('')
+          return undefined
+        }
+        let stopped = false
+        let inFlight = false
+        const poll = async () => {
+          if (stopped || inFlight) return
+          inFlight = true
+          try {
+            const response = await window.fetch(`${ENDPOINT}?callId=${encodeURIComponent(callId)}`, {
+              method: 'GET', credentials: 'same-origin', cache: 'no-store',
+              headers: { 'cache-control': 'no-cache' },
+            })
+            if (stopped) return
+            if (response.status === 404) { setStage('closed'); setPassword(''); return }
+            if (!response.ok) { setMessage('无法连接已认证的 Host 通道。'); return }
+            const result = await response.json()
+            if (!stopped) setStage(result.state || 'closed')
+          } catch {
+            if (!stopped) setMessage('Host 安全通道暂时不可用。')
+          } finally {
+            inFlight = false
+          }
+        }
+        poll()
+        const interval = window.setInterval(poll, 600)
+        return () => { stopped = true; window.clearInterval(interval); setPassword('') }
+      }, [active, callId])
+
+      React.useEffect(() => {
+        if (stage !== 'password') setPassword('')
+      }, [stage])
+
+      async function submit(event) {
+        event.preventDefault()
+        if (!active || busy || stage !== 'password' || !password) return
+        const bytes = new TextEncoder().encode(password)
+        setPassword('')
+        setMessage('')
+        setBusy(true)
         try {
-          const ciphertext = await encryptPassword(password)
-          const accepted = await form.mutate([{ op: 'set', path: [FIELD], value: ciphertext }], state.revision)
-          if (!accepted) throw new Error('profile write refused')
-          setPassword(''); setMessage('saveSuccess')
+          const response = await window.fetch(`${ENDPOINT}?callId=${encodeURIComponent(callId)}`, {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+            headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' },
+            body: bytes,
+          })
+          if (!response.ok) setMessage('Host 未接受本次密码提交。')
+          else { setStage('submitted'); setMessage('密码已一次性提交，未写入聊天或工具参数。') }
         } catch {
-          setMessage('saveFailed')
+          setMessage('密码提交失败。请勿将密码粘贴到聊天或工具参数中。')
         } finally {
-          setSaving(false)
+          bytes.fill(0)
+          setBusy(false)
         }
       }
-      async function saveSettings() {
-        const timeout = Number(timeoutMs)
-        if (!sudoPath.trim() || (cwd && !cwd.startsWith('/')) || !Number.isInteger(timeout) || timeout < 1000 || timeout > 300000) {
-          setMessage('invalidSettings'); return
-        }
-        if (!form || !writable || state.revision === undefined) { setMessage('readOnly'); return }
-        setSaving(true); setMessage('')
-        try {
-          const ops = [
-            { op: 'set', path: ['sudoPath'], value: sudoPath.trim() },
-            cwd ? { op: 'set', path: ['cwd'], value: cwd } : { op: 'unset', path: ['cwd'] },
-            { op: 'set', path: ['timeoutMs'], value: timeout },
-          ]
-          const accepted = await form.mutate(ops, state.revision)
-          if (!accepted) throw new Error('profile write refused')
-          setMessage('settingsSaved')
-        } catch {
-          setMessage('settingsFailed')
-        } finally {
-          setSaving(false)
-        }
-      }
-      async function clear() {
-        if (!form || !writable || state.revision === undefined) { setMessage('readOnly'); return }
-        setSaving(true); setMessage('')
-        try {
-          const accepted = await form.mutate([{ op: 'unset', path: [FIELD] }], state.revision)
-          if (!accepted) throw new Error('profile write refused')
-          setMessage('clearSuccess')
-        } catch {
-          setMessage('clearFailed')
-        } finally {
-          setSaving(false)
-        }
-      }
-      const error = ['emptyPassword', 'readOnly', 'saveFailed', 'clearFailed', 'settingsFailed', 'invalidSettings'].includes(message)
-      return h('div', { style: { display: 'grid', gap: 16, maxWidth: 560, color: 'var(--dsw-alias-label-primary)' } },
-        h('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t('summary')),
-        h('label', { style: { display: 'grid', gap: 6, fontSize: 13 } },
-          h('span', null, t('sudoPath')),
-          h('input', { type: 'text', value: sudoPath, onChange: (event) => setSudoPath(event.target.value), style: inputStyle, disabled: saving })),
-        h('label', { style: { display: 'grid', gap: 6, fontSize: 13 } },
-          h('span', null, t('cwd')),
-          h('input', { type: 'text', value: cwd, onChange: (event) => setCwd(event.target.value), placeholder: '/absolute/path', style: inputStyle, disabled: saving }),
-          h('span', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, t('cwdHint'))),
-        h('label', { style: { display: 'grid', gap: 6, fontSize: 13 } },
-          h('span', null, t('timeout')),
-          h('input', { type: 'number', min: 1000, max: 300000, step: 1, value: timeoutMs, onChange: (event) => setTimeoutMs(event.target.value), style: inputStyle, disabled: saving })),
-        h('button', { type: 'button', disabled: saving || !writable, style: buttonStyle(true, saving || !writable), onClick: saveSettings }, saving ? t('savingSettings') : t('saveSettings')),
-        h('label', { style: { display: 'grid', gap: 6, fontSize: 13 } },
-          h('span', null, t('password')),
-          h('input', { type: 'password', value: password, onChange: (event) => setPassword(event.target.value), autoComplete: 'new-password', style: inputStyle, disabled: saving }),
-          h('span', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, t('passwordHint'))),
-        !writable ? h('p', { style: { margin: 0, color: 'var(--dsw-alias-state-warn-primary)', fontSize: 13 } }, t('readOnly')) : null,
-        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
-          h('button', { type: 'button', disabled: saving || !password || !writable, style: buttonStyle(true, saving || !password || !writable), onClick: save }, saving ? t('saving') : t('save')),
-          h('button', { type: 'button', disabled: saving || !writable, style: buttonStyle(false, saving || !writable), onClick: clear }, t('clear'))),
-        message ? h('p', { role: error ? 'alert' : 'status', style: { margin: 0, color: error ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-state-success-primary)' } }, t(message)) : null)
+
+      let status = '等待 sudo 状态…'
+      if (stage === 'checking') status = '检查操作系统的 sudo 认证缓存…'
+      else if (stage === 'password') status = '认证已过期。请输入 sudo 密码以续期系统自己的短时凭证。'
+      else if (stage === 'receiving' || stage === 'submitted') status = '密码已一次性提交，正在验证或执行命令。'
+      else if (stage === 'executing') status = '命令正在执行。'
+      else if (stage === 'closed') status = phase === 'result' ? '命令调用已结束。' : '请求已关闭、取消或超时。'
+
+      const command = Array.isArray(args.command) ? args.command.join(' ') : '(参数不可用)'
+      return h('section', { style: { padding: 12, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, marginTop: 8, color: 'var(--dsw-alias-label-primary)' } },
+        h('strong', null, 'sudo_execute · 每次命令单独审批'),
+        h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '8px 0' } }, command),
+        h('p', { role: 'status' }, status),
+        active && stage === 'password' ? h('form', { onSubmit: submit },
+          h('label', { htmlFor: `sudo-password-${callId}` }, 'sudo 密码'),
+          h('input', {
+            id: `sudo-password-${callId}`, type: 'password', autoComplete: 'current-password', autoCapitalize: 'none', spellCheck: false,
+            value: password, onChange: (event) => setPassword(event.target.value), disabled: busy, style: { ...styles.input, display: 'block', margin: '6px 0' },
+          }),
+          h('button', { type: 'submit', disabled: busy || !password, style: styles.button }, busy ? '提交中…' : '仅用于本次 sudo 认证'),
+        ) : null,
+        message ? h('p', { role: 'status' }, message) : null,
+        h('small', null, '密码仅经同源、已认证的页面通道提交给 Host；插件不保存密码。缓存有效期由系统 sudoers 的 timestamp_timeout 控制。'),
+      )
     }
 
-    const inject = ['slots', 'locale']
     function apply(ctx) {
-      const t = ctx.locale.bind(NS)
-      ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'sudo-approval: settings locale')
-      ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-        name: 'plugins.row.config',
-        key: `${PACKAGE}#${ENTRY}`,
-        locale: NS,
-      }, SudoSettingsPage)), 'sudo-approval: encrypted password configuration')
-      return { t }
+      ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+        name: 'tool.call.toolview', key: 'sudo_execute',
+      }, SudoCallView)), 'sudo-approval: transient password prompt')
     }
-    return { inject, apply }
-  }
+    return { inject: ['slots'], apply }
+  },
 })
