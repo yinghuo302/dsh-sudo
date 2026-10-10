@@ -15,7 +15,7 @@ DeepSeek Harness 的 sudo 命令工具。每次调用都需要一次单独的人
 
 认证失败、审批拒绝、取消、密码输入超时或没有可用的已认证 Web 页面时，不会绕过保护执行命令。
 
-命令的 stdout 与 stderr 字节数合计不超过 `maxInlineOutputBytes` 时，文本直接作为工具结果返回。超出该值时，输出改为 Harness 会话中的文件附件，stdout 和 stderr 分别交付；不会把大段内容继续塞进模型上下文。若超过每个流的 `maxOutputFileBytes`，只能交付保留的尾部文件，并在结果中明确标记 `outputTruncated`。附件存储不可用时，结果会标明文件交付失败。
+命令的 stdout 与 stderr 字节数合计不超过 `maxInlineOutputBytes` 时，文本直接作为工具结果返回。超出该值时，stdout 和 stderr 分别作为 Harness 会话附件交付，**附件包含各自从第 0 字节开始的完整输出，不只是超出内联阈值的部分**；不会把大段内容继续塞进模型上下文。若某个流超过 `maxOutputFileBytes`，受文件上限约束只能交付保留的尾部，并在结果中明确标记 `outputTruncated`。附件存储不可用时，结果会标明文件交付失败。
 
 ## 设置 sudo 授权有效期
 
@@ -29,7 +29,7 @@ Defaults timestamp_timeout=5
 
 ## 插件设置
 
-这些设置不包含密码：
+这些设置不包含密码。可在 Harness Web 的「Plugins/插件」页打开 `@local/dsh-sudo-approval` 对应条目的配置页，修改后点击“保存设置”；表单通过 Host 提供的配置表单保存到当前 profile，带有 revision 冲突保护并由 Loader 应用，无需重新安装：
 
 - `sudoPath`：sudo 可执行文件，默认 `sudo`。
 - `cwd`：默认工作目录；留空时使用 Host 进程的工作目录。

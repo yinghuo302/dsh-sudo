@@ -109,11 +109,139 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const PACKAGE = '@local/dsh-sudo-approval'
+    const ENTRY = 'dsh-sudo-approval'
+    const SETTINGS_NS = 'sudo.settings'
+    const DEFAULT_INLINE_OUTPUT_BYTES = 64 * 1024
+    const DEFAULT_MAX_OUTPUT_FILE_BYTES = 20 * 1024 * 1024
+    const en = {
+      title: 'Sudo output limits',
+      summary: 'Set how much sudo output is returned inline and how much can be delivered as files.',
+      inlineLabel: 'Inline output limit (bytes)',
+      inlineHint: 'Combined stdout and stderr. Range: 1,024–1,048,576 bytes. Default: 65,536 (64 KiB).',
+      fileLabel: 'Attachment limit per stream (bytes)',
+      fileHint: 'Applied separately to stdout and stderr. Range: 65,536–104,857,600 bytes. Must be at least the inline limit. Default: 20 MiB.',
+      save: 'Save settings',
+      saved: 'Output limits saved.',
+      saveFailed: 'Could not save the settings. Check that this profile allows configuration changes.',
+      invalid: 'Enter whole-byte values within the displayed ranges; the attachment limit must be at least the inline limit.',
+      saving: 'Saving…',
+      loading: 'Loading this plugin’s settings…',
+      unavailable: 'Settings are unavailable in this connection.',
+      readOnly: 'This profile does not allow configuration changes.',
+    }
+    const zh = {
+      title: 'sudo 输出限制',
+      summary: '设置 sudo 输出的内联返回阈值和附件上限。',
+      inlineLabel: '内联输出上限（字节）',
+      inlineHint: 'stdout 与 stderr 合计。范围：1,024–1,048,576 字节。默认：65,536（64 KiB）。',
+      fileLabel: '每个输出流的附件上限（字节）',
+      fileHint: '分别限制 stdout 和 stderr。范围：65,536–104,857,600 字节，且必须不小于内联上限。默认：20 MiB。',
+      save: '保存设置',
+      saved: '输出限制已保存。',
+      saveFailed: '无法保存设置，请检查当前 profile 是否允许修改配置。',
+      invalid: '请输入范围内的整数；附件上限必须不小于内联上限。',
+      saving: '正在保存…',
+      loading: '正在加载插件设置…',
+      unavailable: '当前连接无法读取插件设置。',
+      readOnly: '当前 profile 不允许修改配置。',
+    }
+    const fieldStyle = {
+      boxSizing: 'border-box', width: '100%', minHeight: 38, padding: '8px 10px',
+      color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-base)',
+      border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, font: 'inherit',
+    }
+    const actionStyle = (disabled) => ({
+      minHeight: 36, padding: '7px 14px', borderRadius: 8, cursor: disabled ? 'not-allowed' : 'pointer',
+      color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)',
+      border: '1px solid var(--dsw-alias-border-l2)', font: 'inherit', opacity: disabled ? 0.55 : 1,
+    })
+
+    function SudoSettingsPage(props) {
+      const t = props.t || ((key) => key)
+      const form = props.form
+      const state = form?.state
+      const values = state?.value || {}
+      const [inlineValue, setInlineValue] = React.useState(String(values.maxInlineOutputBytes ?? DEFAULT_INLINE_OUTPUT_BYTES))
+      const [fileValue, setFileValue] = React.useState(String(values.maxOutputFileBytes ?? DEFAULT_MAX_OUTPUT_FILE_BYTES))
+      const [saving, setSaving] = React.useState(false)
+      const [message, setMessage] = React.useState('')
+      const [error, setError] = React.useState(false)
+
+      React.useEffect(() => {
+        if (state?.status !== 'ready') return
+        setInlineValue(String(values.maxInlineOutputBytes ?? DEFAULT_INLINE_OUTPUT_BYTES))
+        setFileValue(String(values.maxOutputFileBytes ?? DEFAULT_MAX_OUTPUT_FILE_BYTES))
+      }, [state?.status, state?.revision, values.maxInlineOutputBytes, values.maxOutputFileBytes])
+
+      if (props.view === 'summary') return t('summary')
+      if (!form || state?.status === 'unavailable') return h('p', { role: 'status' }, t('unavailable'))
+      if (state?.status !== 'ready') return h('p', { role: 'status' }, t('loading'))
+
+      const inlineBytes = Number(inlineValue)
+      const fileBytes = Number(fileValue)
+      const valid = Number.isInteger(inlineBytes) && inlineBytes >= 1024 && inlineBytes <= 1024 * 1024
+        && Number.isInteger(fileBytes) && fileBytes >= 64 * 1024 && fileBytes <= 100 * 1024 * 1024
+        && fileBytes >= inlineBytes
+      const writable = state.writable === true && Number.isInteger(state.revision)
+      async function save() {
+        setMessage('')
+        setError(false)
+        if (!valid) { setMessage('invalid'); setError(true); return }
+        if (!writable) { setMessage('readOnly'); setError(true); return }
+        setSaving(true)
+        try {
+          const accepted = await form.mutate([
+            { op: 'set', path: ['maxInlineOutputBytes'], value: inlineBytes },
+            { op: 'set', path: ['maxOutputFileBytes'], value: fileBytes },
+          ], state.revision)
+          setMessage(accepted ? 'saved' : 'saveFailed')
+          setError(!accepted)
+        } catch {
+          setMessage('saveFailed')
+          setError(true)
+        } finally {
+          setSaving(false)
+        }
+      }
+      const disabled = !writable || saving || !valid
+      const field = (id, labelKey, hintKey, value, setValue, min, max) => h('div', { style: { display: 'grid', gap: 6 } },
+        h('label', { htmlFor: id, style: { fontWeight: 600 } }, t(labelKey)),
+        h('input', {
+          id, type: 'number', inputMode: 'numeric', min, max, step: 1, value,
+          disabled: !writable || saving,
+          onChange: (event) => { setValue(event.target.value); setMessage('') },
+          style: fieldStyle,
+        }),
+        h('small', { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t(hintKey)))
+
+      return h('section', { style: { display: 'grid', gap: 16, maxWidth: 680, padding: '8px 0', color: 'var(--dsw-alias-label-primary)' } },
+        h('div', { style: { display: 'grid', gap: 6 } },
+          h('h2', { style: { margin: 0, fontSize: 20 } }, t('title')),
+          h('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t('summary'))),
+        field('sudo-inline-output-bytes', 'inlineLabel', 'inlineHint', inlineValue, setInlineValue, 1024, 1024 * 1024),
+        field('sudo-output-file-bytes', 'fileLabel', 'fileHint', fileValue, setFileValue, 64 * 1024, 100 * 1024 * 1024),
+        !valid ? h('p', { role: 'alert', style: { margin: 0, color: 'var(--dsw-alias-state-error-primary)' } }, t('invalid')) : null,
+        !writable ? h('p', { role: 'status', style: { margin: 0, color: 'var(--dsw-alias-label-secondary)' } }, t('readOnly')) : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' } },
+          h('button', { type: 'button', disabled, onClick: save, style: actionStyle(disabled) }, saving ? t('saving') : t('save')),
+          message ? h('span', {
+            role: error ? 'alert' : 'status',
+            style: { color: error ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-state-success-primary)' },
+          }, t(message)) : null))
+    }
+
     function apply(ctx) {
+      const t = ctx.locale.bind(SETTINGS_NS)
+      ctx.effect(() => ctx.locale.register(SETTINGS_NS, { en, zh }), 'sudo-approval: output-limit locale')
       ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
         name: 'tool.call.toolview', key: 'sudo_execute',
       }, SudoCallView)), 'sudo-approval: transient password prompt')
+      ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+        name: 'plugins.row.config', key: `${PACKAGE}#${ENTRY}`, locale: SETTINGS_NS,
+      }, SudoSettingsPage)), 'sudo-approval: output-limit settings page')
+      return { t }
     }
-    return { inject: ['slots'], apply }
+    return { inject: ['slots', 'locale'], apply }
   },
 })

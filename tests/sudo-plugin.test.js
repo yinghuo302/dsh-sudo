@@ -228,10 +228,11 @@ test('the combined default inline output limit is 64 KiB and can be raised in co
   raised.cleanup()
 })
 
-test('output over the inline limit is delivered as downloadable attachments', async () => {
+test('output over the inline limit attaches the complete stream from byte zero, not only the overflow', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-sudo-output-test-'))
   const spillPath = join(directory, 'stdout-spill.log')
-  const fullOutput = Buffer.alloc(70 * 1024, 0x41)
+  const streamHeader = Buffer.from('complete stream begins here\\n')
+  const fullOutput = Buffer.concat([streamHeader, Buffer.alloc(70 * 1024 - streamHeader.length, 0x41)])
   await writeFile(spillPath, fullOutput)
   const harness = makeHarness({
     timestampValid: true,
@@ -246,7 +247,9 @@ test('output over the inline limit is delivered as downloadable attachments', as
     assert.equal(result.stdout, '')
     assert.equal(result.stdoutFile.bytes, fullOutput.length)
     assert.equal(result.stderrFile.bytes, Buffer.byteLength('warning\n'))
-    assert.deepEqual(harness.savedFiles.find(({ file }) => file.name === 'sudo-stdout.log').data, fullOutput)
+    const deliveredOutput = harness.savedFiles.find(({ file }) => file.name === 'sudo-stdout.log').data
+    assert.deepEqual(deliveredOutput, fullOutput)
+    assert.deepEqual(deliveredOutput.subarray(0, streamHeader.length), streamHeader)
     assert.equal(result.outputTruncated, false)
     await assert.rejects(readFile(spillPath), { code: 'ENOENT' })
     const blocks = harness.tool.output.render({}, result)

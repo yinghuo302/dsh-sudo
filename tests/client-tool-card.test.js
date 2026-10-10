@@ -7,10 +7,17 @@ globalThis.window = { __ModuleLoader__: { load(module) { registrations.push(modu
 await import('../client.js?secure-prompt-test')
 
 function createReact() {
+  const states = []
+  let cursor = 0
   return {
     createElement(type, props, ...children) { return { type, props: props ?? {}, children } },
-    useState(initial) { return [initial, () => {}] },
+    useState(initial) {
+      const index = cursor++
+      if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial
+      return [states[index], (next) => { states[index] = typeof next === 'function' ? next(states[index]) : next }]
+    },
     useEffect() {},
+    reset(clear = false) { cursor = 0; if (clear) states.length = 0 },
   }
 }
 function walk(node, visit) {
@@ -19,29 +26,120 @@ function walk(node, visit) {
   visit(node)
   walk(node.children, visit)
 }
+function collect(tree) {
+  const nodes = []
+  walk(tree, (node) => nodes.push(node))
+  return nodes
+}
 
-test('Client registers a tool-call view with no config-backed password form', async () => {
+function setupPlugin() {
   assert.equal(registrations.length, 1)
   const { id, factory } = registrations[0]
   assert.equal(id, '@local/dsh-sudo-approval')
-  const plugin = factory((name) => { assert.equal(name, 'react'); return createReact() })
-  assert.deepEqual(plugin.inject, ['slots'])
+  const react = createReact()
+  const plugin = factory((name) => { assert.equal(name, 'react'); return react })
+  assert.deepEqual(plugin.inject, ['slots', 'locale'])
   const slots = []
+  const localeCalls = []
   const ctx = {
     slots: {
-      inject(name, setup) { assert.equal(name, 'tool.call.toolview'); return setup() },
+      inject(_name, setup) { return setup() },
       register(options, component) { slots.push({ options, component }); return () => {} },
+    },
+    locale: {
+      bind(namespace) { assert.equal(namespace, 'sudo.settings'); return (key) => key },
+      register(namespace, dictionaries) { localeCalls.push({ namespace, dictionaries }); return () => {} },
     },
     effect(setup) { return setup() },
   }
-  plugin.apply(ctx)
-  assert.equal(slots.length, 1)
-  assert.deepEqual(slots[0].options, { name: 'tool.call.toolview', key: 'sudo_execute' })
-  const tree = slots[0].component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"]}' } })
-  const nodes = []
-  walk(tree, (node) => nodes.push(node))
+  const injected = plugin.apply(ctx)
+  return { slots, localeCalls, react, injected }
+}
+
+test('Client registers the approved tool card and a Plugin Manager row settings page', () => {
+  const { slots, localeCalls, react, injected } = setupPlugin()
+  assert.equal(slots.length, 2)
+  const toolSlot = slots.find(({ options }) => options.name === 'tool.call.toolview')
+  assert.deepEqual(toolSlot.options, { name: 'tool.call.toolview', key: 'sudo_execute' })
+  react.reset(true)
+  const tree = toolSlot.component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"]}' } })
+  const nodes = collect(tree)
   assert.ok(nodes.some((node) => node.type === 'pre' && node.children[0] === 'id -un'))
   assert.ok(!nodes.some((node) => node.type === 'input' && node.props.type === 'password'))
+
+  const settingsSlot = slots.find(({ options }) => options.name === 'plugins.row.config')
+  assert.deepEqual(settingsSlot.options, {
+    name: 'plugins.row.config',
+    key: '@local/dsh-sudo-approval#dsh-sudo-approval',
+    locale: 'sudo.settings',
+  })
+  assert.equal(settingsSlot.component({ view: 'summary', t: injected.t }), 'summary')
+  assert.equal(localeCalls.length, 1)
+  assert.deepEqual(Object.keys(localeCalls[0].dictionaries.en), Object.keys(localeCalls[0].dictionaries.zh))
+})
+
+test('Plugin settings save both output caps through the Host form with its revision', async () => {
+  const { slots, react, injected } = setupPlugin()
+  const settings = slots.find(({ options }) => options.name === 'plugins.row.config').component
+  const writes = []
+  const form = {
+    state: {
+      status: 'ready',
+      value: { maxInlineOutputBytes: 65536, maxOutputFileBytes: 20971520 },
+      revision: 12,
+      writable: true,
+      mode: 'host',
+    },
+    async mutate(ops, revision) { writes.push({ ops, revision }); return true },
+  }
+
+  react.reset(true)
+  let nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-inline-output-bytes')
+    .props.onChange({ target: { value: '131072' } })
+  nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-output-file-bytes')
+    .props.onChange({ target: { value: '52428800' } })
+
+  react.reset()
+  nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  const save = nodes.find((node) => node.type === 'button')
+  assert.equal(save.props.disabled, false)
+  await save.props.onClick()
+  assert.deepEqual(writes, [{
+    revision: 12,
+    ops: [
+      { op: 'set', path: ['maxInlineOutputBytes'], value: 131072 },
+      { op: 'set', path: ['maxOutputFileBytes'], value: 52428800 },
+    ],
+  }])
+})
+
+test('Plugin settings reject an attachment cap smaller than the inline cap', async () => {
+  const { slots, react, injected } = setupPlugin()
+  const settings = slots.find(({ options }) => options.name === 'plugins.row.config').component
+  let writes = 0
+  const form = {
+    state: {
+      status: 'ready',
+      value: { maxInlineOutputBytes: 65536, maxOutputFileBytes: 20971520 },
+      revision: 1,
+      writable: true,
+      mode: 'host',
+    },
+    async mutate() { writes++; return true },
+  }
+
+  react.reset(true)
+  let nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-output-file-bytes')
+    .props.onChange({ target: { value: '32768' } })
+  react.reset()
+  nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  const save = nodes.find((node) => node.type === 'button')
+  assert.equal(save.props.disabled, true)
+  assert.ok(nodes.some((node) => node.props.role === 'alert'))
+  await save.props.onClick()
+  assert.equal(writes, 0)
 })
 
 test('password stays out of configuration, question APIs, and session prompt text', async () => {
@@ -50,4 +148,17 @@ test('password stays out of configuration, question APIs, and session prompt tex
   assert.match(source, /application\/octet-stream/)
   assert.match(source, /credentials: 'same-origin'/)
   assert.match(source, /type: 'password'/)
+})
+
+test('Client manifest includes plugin settings dependencies and the matching row id', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.equal(manifest.dsh.client.platform, 'web')
+  for (const dependency of [
+    '@deepseek-ai/dsh-client-locale',
+    '@deepseek-ai/dsh-client-ui-settings',
+    '@deepseek-ai/dsh-client-ui-plugin-manager',
+    '@deepseek-ai/dsh-api-remotes',
+  ]) assert.ok(manifest.dsh.client.inject.includes(dependency), `${dependency} must load before the settings page`)
+  assert.match(patch, /id: dsh-sudo-approval/)
 })

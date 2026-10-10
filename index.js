@@ -103,6 +103,8 @@ export function apply(ctx, config = {}) {
     const tailName = `sudo-${streamName}-tail-truncated.log`
     try {
       if (read.spillPath) {
+        // Subprocess spill files preserve the complete stream from byte zero,
+        // including the bytes that were initially held in the in-memory window.
         try {
           const file = await ctx.attachments.saveFileStream({
             data: createReadStream(read.spillPath),
