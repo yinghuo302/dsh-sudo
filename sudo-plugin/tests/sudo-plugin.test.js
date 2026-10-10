@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { apply } from '../runtime-v8.js'
+import { apply } from '../index.js'
 
 function makeHarness({ connectionAllowed = true, timestampValid = false, passwordAccepted = true, legacyConfig = undefined } = {}) {
   let tool

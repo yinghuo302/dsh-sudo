@@ -87,7 +87,7 @@ window.__ModuleLoader__.load({
       let status = '等待 sudo 状态…'
       if (stage === 'checking') status = '检查操作系统的 sudo 认证缓存…'
       else if (stage === 'password') status = '认证已过期。请输入 sudo 密码以续期系统自己的短时凭证。'
-      else if (stage === 'receiving' || stage === 'submitted') status = '密码已一次性提交，正在验证或执行命令。'
+      else if (stage === 'receiving' || stage === 'submitted') status = '密码已一次性提交，正在执行命令。'
       else if (stage === 'executing') status = '命令正在执行。'
       else if (stage === 'closed') status = phase === 'result' ? '命令调用已结束。' : '请求已关闭、取消或超时。'
 

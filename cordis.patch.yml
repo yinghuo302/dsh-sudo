@@ -1,4 +1,0 @@
-# Add the Host tool; the package's dsh.client manifest loads client.js in Web profiles.
-- insert:
-    - id: sudo-review
-      name: dsh-sudo-review
