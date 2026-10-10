@@ -13,7 +13,9 @@ DeepSeek Harness 的 sudo 命令工具。每次调用都需要一次单独的人
 3. Host 先用 `sudo -n -v` 检查操作系统的 sudo 时间戳。若仍有效，获批命令通过 `sudo -n -- ...` 执行。
 4. 若时间戳不可用，工具卡片显示遮蔽密码输入框。密码通过同源、已认证的临时通道传给 Host，并仅用于本次获批命令：`sudo -S -p '' -- ...`。插件不保存密码，也不把密码放进工具参数、聊天、会话记录或模型可见结果。
 
-认证失败、审批拒绝、取消、密码输入超时或没有可用的已认证 Web 页面时，不会绕过保护执行命令。命令的 stdout 和 stderr 各自最多收集 256 KiB。
+认证失败、审批拒绝、取消、密码输入超时或没有可用的已认证 Web 页面时，不会绕过保护执行命令。
+
+命令的 stdout 与 stderr 字节数合计不超过 `maxInlineOutputBytes` 时，文本直接作为工具结果返回。超出该值时，输出改为 Harness 会话中的文件附件，stdout 和 stderr 分别交付；不会把大段内容继续塞进模型上下文。若超过每个流的 `maxOutputFileBytes`，只能交付保留的尾部文件，并在结果中明确标记 `outputTruncated`。附件存储不可用时，结果会标明文件交付失败。
 
 ## 设置 sudo 授权有效期
 
@@ -33,6 +35,8 @@ Defaults timestamp_timeout=5
 - `cwd`：默认工作目录；留空时使用 Host 进程的工作目录。
 - `timeoutMs`：命令超时，1,000–300,000 毫秒，默认 120,000。
 - `passwordWaitMs`：密码卡片等待时间，10,000–300,000 毫秒，默认 180,000。它只限制输入等待时间，不是 sudo 授权有效期。
+- `maxInlineOutputBytes`：stdout 与 stderr 合计的直接返回上限，1 KiB–1 MiB，默认 64 KiB。
+- `maxOutputFileBytes`：超限后每个输出流的文件上限，64 KiB–100 MiB，默认 20 MiB；必须不小于 `maxInlineOutputBytes`。超过时只交付保留的尾部，并明确标记截断。
 
 ## 使用边界
 

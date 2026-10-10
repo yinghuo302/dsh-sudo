@@ -1,19 +1,24 @@
+import { createReadStream } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import z from '@deepseek-ai/schemastery'
 
 const TOOL = 'sudo_execute'
-const ROUTE = '/api/dsh-sudo/secret'
+const ROUTE = '/api/dsh-sudo/secret-v2'
 const MAX_SECRET_BYTES = 4096
-const MAX_OUTPUT = 256 * 1024
+const DEFAULT_INLINE_OUTPUT_BYTES = 64 * 1024
+const DEFAULT_MAX_OUTPUT_FILE_BYTES = 20 * 1024 * 1024
 const DEFAULT_PASSWORD_WAIT_MS = 3 * 60 * 1000
 
 export const name = '@local/dsh-sudo-approval'
-export const inject = ['tools', 'subprocess', 'webServer', 'connection', 'configEditor']
+export const inject = ['tools', 'subprocess', 'webServer', 'connection', 'configEditor', 'attachments']
 
 export const Config = z.object({
   sudoPath: z.string().default('sudo').volatile(),
   cwd: z.string().default(process.cwd()).volatile(),
   timeoutMs: z.number().step(1).min(1000).max(300000).default(120000).volatile(),
   passwordWaitMs: z.number().step(1).min(10000).max(300000).default(DEFAULT_PASSWORD_WAIT_MS).volatile(),
+  maxInlineOutputBytes: z.number().step(1).min(1024).max(1024 * 1024).default(DEFAULT_INLINE_OUTPUT_BYTES).volatile(),
+  maxOutputFileBytes: z.number().step(1).min(64 * 1024).max(100 * 1024 * 1024).default(DEFAULT_MAX_OUTPUT_FILE_BYTES).volatile(),
 })
 
 function json(res, status, value) {
@@ -70,7 +75,12 @@ export function apply(ctx, config = {}) {
   const defaultCwd = config.cwd.get() || process.cwd()
   const timeoutMs = config.timeoutMs.get()
   const passwordWaitMs = config.passwordWaitMs.get()
+  const maxInlineOutputBytes = config.maxInlineOutputBytes.get()
+  const maxOutputFileBytes = config.maxOutputFileBytes.get()
   if (!sudoPath || sudoPath.includes('\0')) throw new Error('sudoPath is invalid')
+  if (maxOutputFileBytes < maxInlineOutputBytes) {
+    throw new Error('maxOutputFileBytes must be at least maxInlineOutputBytes')
+  }
 
   // Drop the old volatile ciphertext from the profile's explicit override after
   // upgrade. Inspect only key presence; never read, log, or migrate its value.
@@ -87,14 +97,44 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  async function runSudo(executable, args, cwd, signal, password) {
+  async function saveOutputFile(read, streamName, signal) {
+    if (read.nextOffset === 0) return { file: null, preview: '', truncated: false, deliveryError: false }
+    const completeName = `sudo-${streamName}.log`
+    const tailName = `sudo-${streamName}-tail-truncated.log`
+    try {
+      if (read.spillPath) {
+        try {
+          const file = await ctx.attachments.saveFileStream({
+            data: createReadStream(read.spillPath),
+            signal,
+            name: completeName,
+          })
+          return { file, preview: '', truncated: false, deliveryError: false }
+        } finally {
+          await unlink(read.spillPath).catch(() => {})
+        }
+      }
+      const file = await ctx.attachments.saveFile({
+        data: Buffer.from(read.text, 'utf8'),
+        name: read.lossy ? tailName : completeName,
+      })
+      return { file, preview: '', truncated: read.lossy, deliveryError: false }
+    } catch {
+      return { file: null, preview: '', truncated: true, deliveryError: true }
+    }
+  }
+
+  async function runSudo(executable, args, cwd, signal, password, captureOutput = true) {
+    const outputCollect = captureOutput
+      ? { maxBytes: maxInlineOutputBytes, spill: { maxBytes: maxOutputFileBytes } }
+      : { maxBytes: 1024 }
     const handle = ctx.subprocess.spawn({
       argv: [executable, ...args],
       cwd,
       stdio: {
         stdin: password !== undefined ? 'pipe' : 'ignore',
-        stdout: { maxBytes: MAX_OUTPUT },
-        stderr: { maxBytes: MAX_OUTPUT },
+        stdout: outputCollect,
+        stderr: outputCollect,
       },
       graceMs: 2000,
       signal,
@@ -121,10 +161,39 @@ export function apply(ctx, config = {}) {
       }
     }
     const outcome = await handle.done
+    if (!captureOutput) return { outcome, outputMode: 'inline', stdout: '', stderr: '', stdoutFile: null, stderrFile: null, totalOutputBytes: 0, outputTruncated: false, deliveryError: '' }
+    const stdout = handle.collected.stdout?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
+    const stderr = handle.collected.stderr?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
+    const totalOutputBytes = stdout.nextOffset + stderr.nextOffset
+    if (totalOutputBytes <= maxInlineOutputBytes && !stdout.lossy && !stderr.lossy) {
+      return {
+        outcome,
+        outputMode: 'inline',
+        stdout: stdout.text,
+        stderr: stderr.text,
+        stdoutFile: null,
+        stderrFile: null,
+        totalOutputBytes,
+        outputTruncated: false,
+        deliveryError: '',
+      }
+    }
+
+    const [stdoutArtifact, stderrArtifact] = await Promise.all([
+      saveOutputFile(stdout, 'stdout', signal),
+      saveOutputFile(stderr, 'stderr', signal),
+    ])
+    const deliveryFailed = stdoutArtifact.deliveryError || stderrArtifact.deliveryError
     return {
       outcome,
-      stdout: handle.collected.stdout?.readFrom(0).text ?? '',
-      stderr: handle.collected.stderr?.readFrom(0).text ?? '',
+      outputMode: deliveryFailed ? 'file-error' : 'files',
+      stdout: stdoutArtifact.preview,
+      stderr: stderrArtifact.preview,
+      stdoutFile: stdoutArtifact.file,
+      stderrFile: stderrArtifact.file,
+      totalOutputBytes,
+      outputTruncated: stdoutArtifact.truncated || stderrArtifact.truncated,
+      deliveryError: deliveryFailed ? 'One or more output files could not be delivered.' : '',
     }
   }
 
@@ -198,9 +267,11 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  const unregisterTool = ctx.tools.register({
+  let unregisterTool
+  try {
+    unregisterTool = ctx.tools.register({
     name: TOOL,
-    description: 'Run one sudo command after a separate, one-time human approval. If the OS sudo timestamp is expired, enter the password only in the masked DSH tool card; never put it in arguments or chat. The password is not persisted by this plugin.',
+    description: 'Run one sudo command after separate human approval. If the OS sudo timestamp is expired, enter the password only in the masked DSH tool card; never put it in arguments or chat. Output within the configured inline limit is returned directly; larger output is delivered as file attachments, subject to the per-stream file cap. The password is not persisted.',
     parameters: {
       type: 'object',
       properties: {
@@ -217,11 +288,51 @@ export function apply(ctx, config = {}) {
     output: {
       schema: {
         type: 'object',
-        properties: { stdout: { type: 'string' }, stderr: { type: 'string' }, exitCode: { type: 'string' }, signal: { type: 'string' } },
-        required: ['stdout', 'stderr', 'exitCode', 'signal'],
+        properties: {
+          outputMode: { type: 'string', enum: ['inline', 'files', 'file-error'] },
+          stdout: { type: 'string' },
+          stderr: { type: 'string' },
+          stdoutFile: {
+            oneOf: [
+              { type: 'object', properties: { attachmentId: { type: 'string' }, name: { type: 'string' }, bytes: { type: 'integer' } }, required: ['attachmentId', 'name', 'bytes'], additionalProperties: false },
+              { type: 'null' },
+            ],
+          },
+          stderrFile: {
+            oneOf: [
+              { type: 'object', properties: { attachmentId: { type: 'string' }, name: { type: 'string' }, bytes: { type: 'integer' } }, required: ['attachmentId', 'name', 'bytes'], additionalProperties: false },
+              { type: 'null' },
+            ],
+          },
+          totalOutputBytes: { type: 'integer' },
+          outputTruncated: { type: 'boolean' },
+          deliveryError: { type: 'string' },
+          exitCode: { type: 'string' },
+          signal: { type: 'string' },
+        },
+        required: ['outputMode', 'stdout', 'stderr', 'stdoutFile', 'stderrFile', 'totalOutputBytes', 'outputTruncated', 'deliveryError', 'exitCode', 'signal'],
         additionalProperties: false,
       },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      render: (_args, value) => {
+        if (value.outputMode === 'inline') return [{ type: 'text', text: JSON.stringify(value) }]
+        const summary = {
+          outputMode: value.outputMode,
+          totalOutputBytes: value.totalOutputBytes,
+          outputTruncated: value.outputTruncated,
+          exitCode: value.exitCode,
+          signal: value.signal,
+          stdoutFile: value.stdoutFile ? { name: value.stdoutFile.name, bytes: value.stdoutFile.bytes } : null,
+          stderrFile: value.stderrFile ? { name: value.stderrFile.name, bytes: value.stderrFile.bytes } : null,
+          deliveryError: value.deliveryError,
+          ...(value.stdout ? { stdoutPreview: value.stdout } : {}),
+          ...(value.stderr ? { stderrPreview: value.stderr } : {}),
+        }
+        return [
+          { type: 'text', text: JSON.stringify(summary) },
+          ...(value.stdoutFile ? [{ type: 'file', attachment: value.stdoutFile }] : []),
+          ...(value.stderrFile ? [{ type: 'file', attachment: value.stderrFile }] : []),
+        ]
+      },
     },
     timeoutMs: timeoutMs + passwordWaitMs,
     async execute(args, exec) {
@@ -240,7 +351,7 @@ export function apply(ctx, config = {}) {
         const executable = await ctx.subprocess.resolveExecutable(sudoPath, undefined, exec.signal)
         // First use sudo's own timestamp. A live OS ticket avoids asking again;
         // the plugin never retains a password or maintains an auth lease itself.
-        const cached = await runSudo(executable, ['-n', '-v'], cwd, exec.signal)
+        const cached = await runSudo(executable, ['-n', '-v'], cwd, exec.signal, undefined, false)
         let result
         if (cached.outcome.exitCode !== 0) {
           password = await askForPassword(exec.callId, entry, exec.signal)
@@ -256,8 +367,14 @@ export function apply(ctx, config = {}) {
           result = await runSudo(executable, ['-n', '--', ...argv], cwd, exec.signal)
         }
         return {
+          outputMode: result.outputMode,
           stdout: result.stdout,
           stderr: result.stderr,
+          stdoutFile: result.stdoutFile ? { attachmentId: result.stdoutFile.attachmentId, name: result.stdoutFile.name, bytes: result.stdoutFile.bytes } : null,
+          stderrFile: result.stderrFile ? { attachmentId: result.stderrFile.attachmentId, name: result.stderrFile.name, bytes: result.stderrFile.bytes } : null,
+          totalOutputBytes: result.totalOutputBytes,
+          outputTruncated: result.outputTruncated,
+          deliveryError: result.deliveryError,
           exitCode: result.outcome.exitCode === null ? '' : String(result.outcome.exitCode),
           signal: result.outcome.signal ?? '',
         }
@@ -275,10 +392,15 @@ export function apply(ctx, config = {}) {
       return { card: 'terminal', title: `sudo ${command}`, description: 'Requires one-time approval; password prompt appears only when the sudo timestamp has expired.', cwd: args.cwd ?? defaultCwd }
     },
     presentResult(_args, result) {
+      if (result.content?.some((block) => block.type === 'file')) return undefined
       const value = result.content?.[0]?.text ?? ''
       return { card: 'terminal', title: 'sudo result', output: value }
     },
-  })
+    })
+  } catch (error) {
+    disposeRoute()
+    throw error
+  }
 
   const unregisterApproval = ctx.on('tools/pre-execute', (execution, next) => {
     if (execution.name !== TOOL) return next()

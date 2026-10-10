@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const ENDPOINT = '/api/dsh-sudo/secret'
+    const ENDPOINT = '/api/dsh-sudo/secret-v2'
     const styles = {
       input: { boxSizing: 'border-box', width: '100%', minHeight: 36, padding: '8px 10px', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-base)', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, font: 'inherit' },
       button: { minHeight: 34, padding: '7px 12px', borderRadius: 8, color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', font: 'inherit' },
