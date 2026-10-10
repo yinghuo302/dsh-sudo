@@ -1,18 +1,49 @@
-# DSH Sudo
+# DSH Sudo 审批插件
 
-The only maintained and installable package is [`sudo-plugin/`](sudo-plugin/). Do not install the former experimental root-level `dsh-sudo-review` prototype; it used shell-string execution and has been removed.
+DeepSeek Harness 的 sudo 命令工具。每次调用都需要一次单独的人工审批；只有系统 sudo 凭证缓存尚未过期时，才会跳过密码输入。
 
-## Current package
+## 安装
 
-- Host entry: [`sudo-plugin/index.js`](sudo-plugin/index.js)
-- Web password card: [`sudo-plugin/client.js`](sudo-plugin/client.js)
-- Bundle patch: [`sudo-plugin/cordis.patch.yml`](sudo-plugin/cordis.patch.yml)
-- Security model and sudoers TTL configuration: [`sudo-plugin/README.md`](sudo-plugin/README.md)
-- Tests: `sudo-plugin/tests/`
+使用 Harness Plugin Manager 安装当前目录 `dsh-sudo/`。插件没有安装脚本。
 
-Every `sudo_execute` invocation requires its own Harness approval. Passwords are entered in the masked tool card, sent through a same-origin authenticated Host route, and used only for the approved command; the plugin does not persist them. The OS sudo timestamp, configured through sudoers `timestamp_timeout`, controls how long subsequent calls can avoid another password prompt.
+## 执行与授权
 
-Run the package tests from `sudo-plugin/`:
+1. 模型以参数数组提交命令；插件不调用 shell。
+2. Harness 对每条 `sudo_execute` 调用单独请求人工审批。
+3. Host 先用 `sudo -n -v` 检查操作系统的 sudo 时间戳。若仍有效，获批命令通过 `sudo -n -- ...` 执行。
+4. 若时间戳不可用，工具卡片显示遮蔽密码输入框。密码通过同源、已认证的临时通道传给 Host，并仅用于本次获批命令：`sudo -S -p '' -- ...`。插件不保存密码，也不把密码放进工具参数、聊天、会话记录或模型可见结果。
+
+认证失败、审批拒绝、取消、密码输入超时或没有可用的已认证 Web 页面时，不会绕过保护执行命令。命令的 stdout 和 stderr 各自最多收集 256 KiB。
+
+## 设置 sudo 授权有效期
+
+凭证缓存由操作系统 sudo 管理，不由插件保存密码或自行延长授权。管理员可用 `visudo` 在 sudoers 中配置 `timestamp_timeout`。例如，以下全局设置会将空闲时间设为 5 分钟：
+
+```sudoers
+Defaults timestamp_timeout=5
+```
+
+如需限定到某个用户，请使用 sudoers 支持的用户级 Defaults 语法。将值设为 `0` 会要求每次重新认证。修改后请根据本机 sudo 版本和策略确认实际生效时间。
+
+## 插件设置
+
+这些设置不包含密码：
+
+- `sudoPath`：sudo 可执行文件，默认 `sudo`。
+- `cwd`：默认工作目录；留空时使用 Host 进程的工作目录。
+- `timeoutMs`：命令超时，1,000–300,000 毫秒，默认 120,000。
+- `passwordWaitMs`：密码卡片等待时间，10,000–300,000 毫秒，默认 180,000。它只限制输入等待时间，不是 sudo 授权有效期。
+
+## 使用边界
+
+- 即使系统 sudo 时间戳有效，每条命令仍需单独人工审批。
+- 插件不会限制 sudoers 允许的命令；应由系统管理员在 sudoers 中限制可用权限。
+- 密码只在浏览器与 Host 的临时认证流程以及 sudo stdin 中短暂存在。受感染的浏览器、恶意同源脚本或受感染的 Host 不在此插件的保护范围内。
+- 运行密码提示需要已连接并通过 Harness 认证的 Web 页面。不要把密码输入聊天、命令参数或审批说明。
+
+## 检查
+
+在插件目录运行：
 
 ```sh
 node --check index.js
