@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-sudo-approval",
-  "version": "2.3.2",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
-  "description": "Per-command approved sudo with transient masked authentication for DeepSeek Harness",
+  "description": "Sudo commands with fresh password confirmation and a reject action for DeepSeek Harness",
   "main": "./index.js",
   "scripts": { "test": "node --test tests/*.test.js" },
   "exports": { ".": "./index.js", "./client": "./client.js" },

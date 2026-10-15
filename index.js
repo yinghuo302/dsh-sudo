@@ -235,8 +235,15 @@ export function apply(ctx, config = {}) {
       const entry = pending.get(callId)
       if (!entry) return json(res, 404, { error: 'no active sudo request' })
       if (req.method === 'GET') return json(res, 200, { state: entry.stage })
+      if (req.method === 'DELETE') {
+        if (entry.stage !== 'password' || typeof entry.reject !== 'function') {
+          return json(res, 409, { error: 'not waiting for a password decision' })
+        }
+        entry.reject(new Error('sudo request rejected by user; command was not executed.'))
+        return json(res, 200, { rejected: true })
+      }
       if (req.method !== 'POST') {
-        res.writeHead(405, { allow: 'GET, POST', 'cache-control': 'no-store' })
+        res.writeHead(405, { allow: 'GET, POST, DELETE', 'cache-control': 'no-store' })
         return res.end()
       }
       if (req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/octet-stream') {
@@ -270,7 +277,7 @@ export function apply(ctx, config = {}) {
   try {
     unregisterTool = ctx.tools.register({
     name: TOOL,
-    description: 'Run one sudo command after separate human approval and a fresh password card on every invocation. Never put passwords in arguments or chat. Sudoers NOPASSWD or !authenticate rules can bypass sudo password verification and should not be used for commands that must require a password. Output is inline up to the configured limit or delivered as bounded attachments; the plugin does not persist passwords.',
+    description: 'Run one sudo command. Every invocation asks the user for a fresh password in the masked card, which can also reject the command before execution. Never put passwords in command arguments or chat. Sudoers NOPASSWD or !authenticate rules can bypass sudo password verification and should not be used for commands that must require a password. Output is inline up to the configured limit or delivered as bounded attachments; the plugin does not persist passwords.',
     parameters: {
       type: 'object',
       properties: {
@@ -379,7 +386,7 @@ export function apply(ctx, config = {}) {
     },
     presentCall(args) {
       const command = Array.isArray(args.command) ? args.command.join(' ') : '(invalid command)'
-      return { card: 'terminal', title: `sudo ${command}`, description: 'Requires one-time approval and fresh sudo password entry for each command.', cwd: args.cwd ?? defaultCwd }
+      return { card: 'terminal', title: `sudo ${command}`, description: 'The user confirms or rejects this command in the password card; no separate approval prompt.', cwd: args.cwd ?? defaultCwd }
     },
     presentResult(_args, result) {
       if (result.content?.some((block) => block.type === 'file')) return undefined
@@ -392,18 +399,7 @@ export function apply(ctx, config = {}) {
     throw error
   }
 
-  const unregisterApproval = ctx.on('tools/pre-execute', (execution, next) => {
-    if (execution.name !== TOOL) return next()
-    const command = JSON.stringify(execution.arguments?.command ?? [])
-    return {
-      kind: 'ask',
-      reason: `Approve sudo command: ${command}`,
-      displayReason: { en: `Run sudo command: ${command}`, zh: `执行 sudo 命令：${command}` },
-    }
-  })
-
   ctx.effect(() => () => {
-    unregisterApproval()
     unregisterTool()
     disposeRoute()
     for (const entry of pending.values()) {

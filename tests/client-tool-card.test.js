@@ -18,6 +18,7 @@ function createReact() {
     },
     useEffect() {},
     reset(clear = false) { cursor = 0; if (clear) states.length = 0 },
+    seed(values) { states.splice(0, states.length, ...values); cursor = 0 },
   }
 }
 function walk(node, visit) {
@@ -56,7 +57,7 @@ function setupPlugin() {
   return { slots, localeCalls, react, injected }
 }
 
-test('Client registers the approved tool card and a Plugin Manager row settings page', () => {
+test('Client registers the password confirmation and reject card plus a Plugin Manager row settings page', async () => {
   const { slots, localeCalls, react, injected } = setupPlugin()
   assert.equal(slots.length, 2)
   const toolSlot = slots.find(({ options }) => options.name === 'tool.call.toolview')
@@ -66,6 +67,25 @@ test('Client registers the approved tool card and a Plugin Manager row settings 
   const nodes = collect(tree)
   assert.ok(nodes.some((node) => node.type === 'pre' && node.children[0] === 'id -un'))
   assert.ok(!nodes.some((node) => node.type === 'input' && node.props.type === 'password'))
+
+  react.reset(true)
+  react.seed(['password', '', '', false])
+  const passwordView = collect(toolSlot.component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"]}' } }))
+  const reject = passwordView.find((node) => node.type === 'button' && node.children[0] === '拒绝执行')
+  assert.ok(reject)
+  assert.equal(reject.props.type, 'button')
+  assert.equal(reject.props.disabled, false)
+  const originalFetch = window.fetch
+  const requests = []
+  window.fetch = async (url, options) => { requests.push({ url, options }); return { ok: true } }
+  try {
+    await reject.props.onClick()
+    assert.equal(requests[0].options.method, 'DELETE')
+    assert.equal(requests[0].options.credentials, 'same-origin')
+    assert.equal(requests[0].options.body, undefined)
+  } finally {
+    window.fetch = originalFetch
+  }
 
   const settingsSlot = slots.find(({ options }) => options.name === 'plugins.row.config')
   assert.deepEqual(settingsSlot.options, {

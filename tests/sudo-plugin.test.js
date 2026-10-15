@@ -158,12 +158,19 @@ test('tool registration failure cleans up the already registered password route'
   assert.equal(routeDisposed, true)
 })
 
-test('separate one-time approval is required for sudo tool dispatch', async () => {
+test('password card replaces separate approval and rejection stops before sudo', async () => {
   const harness = makeHarness()
-  const args = { command: ['/usr/bin/id', '-un'] }
-  const decision = harness.approvalListener({ name: 'sudo_execute', arguments: args }, async () => ({ kind: 'allow' }))
-  assert.equal(decision.kind, 'ask')
-  assert.match(decision.reason, /id/)
+  assert.equal(harness.approvalListener, undefined)
+  const callId = 'call-user-reject'
+  const execution = harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, { callId, signal: new AbortController().signal })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal((await getState(harness, callId)).state, 'password')
+  const response = responseCapture()
+  await harness.route.handler(request('DELETE', callId), response)
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body), { rejected: true })
+  await assert.rejects(execution, /sudo request rejected by user/)
+  assert.equal(harness.spawns.length, 0)
   harness.cleanup()
 })
 
@@ -312,7 +319,7 @@ test('rejected sudo password never dispatches the privileged command', async () 
   harness.cleanup()
 })
 
-test('untrusted requests cannot poll or submit a pending password', async () => {
+test('untrusted requests cannot poll, reject, or submit a pending password', async () => {
   const harness = makeHarness({ connectionAllowed: false })
   const callId = 'call-denied'
   const pendingExecution = harness.tool.execute({ command: ['/usr/bin/id'] }, { callId, signal: new AbortController().signal })
@@ -320,6 +327,9 @@ test('untrusted requests cannot poll or submit a pending password', async () => 
   const res = responseCapture()
   await harness.route.handler({ ...request('GET', callId), headers: { origin: 'http://localhost', host: 'localhost' } }, res)
   assert.equal(res.status, 401)
+  const rejectResponse = responseCapture()
+  await harness.route.handler({ ...request('DELETE', callId), headers: { origin: 'http://localhost', host: 'localhost' } }, rejectResponse)
+  assert.equal(rejectResponse.status, 401)
   harness.cleanup()
   await assert.rejects(pendingExecution)
 })
