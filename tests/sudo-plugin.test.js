@@ -5,11 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
 
-function makeHarness({ connectionAllowed = true, timestampValid = false, passwordAccepted = true, legacyConfig = undefined, output = { stdout: 'root\n', stderr: '' }, maxInlineOutputBytes = 64 * 1024, maxOutputFileBytes = 20 * 1024 * 1024, attachmentFailure = false } = {}) {
+function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacyConfig = undefined, output = { stdout: 'root\n', stderr: '' }, maxInlineOutputBytes = 64 * 1024, maxOutputFileBytes = 20 * 1024 * 1024, attachmentFailure = false } = {}) {
   let tool
   let approvalListener
   let route
-  let timestamp = timestampValid
   let currentLegacyConfig = legacyConfig
   let cleanup
   const spawns = []
@@ -30,8 +29,7 @@ function makeHarness({ connectionAllowed = true, timestampValid = false, passwor
         spawns.push(spec)
         let settle
         const done = new Promise((resolve) => { settle = resolve })
-        const needsPassword = spec.stdio.stdin === 'pipe'
-        const isTargetCommand = spec.argv.includes('/usr/bin/id') && (!needsPassword || passwordAccepted)
+        const isTargetCommand = spec.argv.includes('/usr/bin/id') && passwordAccepted
         const streamRead = (name) => {
           if (!isTargetCommand) return { text: '', nextOffset: 0, lossy: false }
           const value = output[name]
@@ -47,16 +45,10 @@ function makeHarness({ connectionAllowed = true, timestampValid = false, passwor
             passwordBytes.push(Buffer.from(bytes))
             assert.deepEqual(bytes, Buffer.from('test-secret\n'))
             bytes.fill(0)
-            timestamp = passwordAccepted
             callback()
             settle({ exitCode: passwordAccepted ? 0 : 1, signal: null })
           },
         } : undefined
-        if (spec.stdio.stdin !== 'pipe') {
-          const validating = spec.argv.includes('-v')
-          const offline = spec.argv.includes('-n')
-          settle({ exitCode: !validating || timestamp || !offline ? 0 : 1, signal: null })
-        }
         return {
           stdin,
           done,
@@ -128,6 +120,15 @@ async function getState(harness, callId) {
   await harness.route.handler(request('GET', callId), res)
   return { status: res.status, ...JSON.parse(res.body) }
 }
+async function executeWithPassword(harness, args, callId, password = 'test-secret') {
+  const execution = harness.tool.execute(args, { callId, signal: new AbortController().signal })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal((await getState(harness, callId)).state, 'password')
+  const response = responseCapture()
+  await harness.route.handler(request('POST', callId, Buffer.from(password)), response)
+  assert.equal(response.status, 200)
+  return execution
+}
 
 test('upgrade removes the obsolete ciphertext key without reading or logging its value', async () => {
   const harness = makeHarness({ legacyConfig: { sudoPasswordCiphertext: 'opaque-ciphertext', sudoPath: 'sudo' } })
@@ -189,40 +190,48 @@ test('valid password runs the approved command directly and is never persisted o
   assert.equal(JSON.stringify(result).includes('test-secret'), false)
   assert.equal(harness.spawns.some(({ argv }) => argv.includes('/bin/sh')), false)
   assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [
-    ['-n', '-v'],
-    ['-S', '-p', '', '--', '/usr/bin/id', '-un'],
+    ['-k', '-S', '-p', '', '--', '/usr/bin/id', '-un'],
   ])
   assert.equal(harness.passwordBytes.length, 1)
   assert.equal(harness.passwordBytes[0].toString(), 'test-secret\n')
   harness.cleanup()
 })
 
-test('valid OS sudo ticket skips password prompt but still invokes sudo noninteractively', async () => {
-  const harness = makeHarness({ timestampValid: true })
-  const callId = 'call-cached'
-  // Establish a simulated OS-owned sudo timestamp before the plugin call.
-  harness.spawns.length = 0
-  const result = await harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, { callId, signal: new AbortController().signal })
-  assert.equal(result.outputMode, 'inline')
-  assert.equal(result.stdout, 'root\n')
-  assert.equal(result.stderr, '')
-  assert.equal(result.totalOutputBytes, 5)
-  assert.equal(result.exitCode, '0')
-  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [['-n', '-v'], ['-n', '--', '/usr/bin/id', '-un']])
+test('every invocation asks for a fresh password, even after a successful previous command', async () => {
+  const harness = makeHarness()
+  async function run(callId) {
+    const execution = harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, { callId, signal: new AbortController().signal })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((await getState(harness, callId)).state, 'password')
+    const response = responseCapture()
+    await harness.route.handler(request('POST', callId, Buffer.from('test-secret')), response)
+    assert.equal(response.status, 200)
+    return execution
+  }
+
+  const first = await run('call-fresh-password-1')
+  assert.equal((await first).exitCode, '0')
+  const second = await run('call-fresh-password-2')
+  assert.equal((await second).exitCode, '0')
+  assert.equal(harness.passwordBytes.length, 2)
+  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [
+    ['-k', '-S', '-p', '', '--', '/usr/bin/id', '-un'],
+    ['-k', '-S', '-p', '', '--', '/usr/bin/id', '-un'],
+  ])
   harness.cleanup()
 })
 
 test('the combined default inline output limit is 64 KiB and can be raised in configuration', async () => {
   const chunk = 'x'.repeat(32 * 1024)
-  const harness = makeHarness({ timestampValid: true, output: { stdout: chunk, stderr: chunk } })
-  const result = await harness.tool.execute({ command: ['/usr/bin/id'] }, { callId: 'call-inline-limit', signal: new AbortController().signal })
+  const harness = makeHarness({ output: { stdout: chunk, stderr: chunk } })
+  const result = await executeWithPassword(harness, { command: ['/usr/bin/id'] }, 'call-inline-limit')
   assert.equal(result.outputMode, 'inline')
   assert.equal(result.totalOutputBytes, 64 * 1024)
   assert.equal(harness.savedFiles.length, 0)
   harness.cleanup()
 
-  const raised = makeHarness({ timestampValid: true, maxInlineOutputBytes: 128 * 1024, output: { stdout: 'y'.repeat(70 * 1024), stderr: '' } })
-  const raisedResult = await raised.tool.execute({ command: ['/usr/bin/id'] }, { callId: 'call-inline-raised', signal: new AbortController().signal })
+  const raised = makeHarness({ maxInlineOutputBytes: 128 * 1024, output: { stdout: 'y'.repeat(70 * 1024), stderr: '' } })
+  const raisedResult = await executeWithPassword(raised, { command: ['/usr/bin/id'] }, 'call-inline-raised')
   assert.equal(raisedResult.outputMode, 'inline')
   assert.equal(raisedResult.totalOutputBytes, 70 * 1024)
   raised.cleanup()
@@ -235,14 +244,13 @@ test('output over the inline limit attaches the complete stream from byte zero, 
   const fullOutput = Buffer.concat([streamHeader, Buffer.alloc(70 * 1024 - streamHeader.length, 0x41)])
   await writeFile(spillPath, fullOutput)
   const harness = makeHarness({
-    timestampValid: true,
     output: {
       stdout: { text: 'A'.repeat(64 * 1024), nextOffset: fullOutput.length, lossy: true, spillPath },
       stderr: 'warning\n',
     },
   })
   try {
-    const result = await harness.tool.execute({ command: ['/usr/bin/id'] }, { callId: 'call-file-output', signal: new AbortController().signal })
+    const result = await executeWithPassword(harness, { command: ['/usr/bin/id'] }, 'call-file-output')
     assert.equal(result.outputMode, 'files')
     assert.equal(result.stdout, '')
     assert.equal(result.stdoutFile.bytes, fullOutput.length)
@@ -263,10 +271,9 @@ test('output over the inline limit attaches the complete stream from byte zero, 
 
 test('output beyond the per-stream file cap marks the delivered tail as truncated', async () => {
   const harness = makeHarness({
-    timestampValid: true,
     output: { stdout: { text: 'tail-only', nextOffset: 21 * 1024 * 1024, lossy: true }, stderr: '' },
   })
-  const result = await harness.tool.execute({ command: ['/usr/bin/id'] }, { callId: 'call-file-cap', signal: new AbortController().signal })
+  const result = await executeWithPassword(harness, { command: ['/usr/bin/id'] }, 'call-file-cap')
   assert.equal(result.outputMode, 'files')
   assert.equal(result.outputTruncated, true)
   assert.equal(result.stdoutFile.name, 'sudo-stdout-tail-truncated.log')
@@ -276,11 +283,10 @@ test('output beyond the per-stream file cap marks the delivered tail as truncate
 
 test('attachment failure returns a bounded error summary instead of overflowing inline output', async () => {
   const harness = makeHarness({
-    timestampValid: true,
     attachmentFailure: true,
     output: { stdout: { text: 'tail'.repeat(1000), nextOffset: 70 * 1024, lossy: true }, stderr: '' },
   })
-  const result = await harness.tool.execute({ command: ['/usr/bin/id'] }, { callId: 'call-attachment-failure', signal: new AbortController().signal })
+  const result = await executeWithPassword(harness, { command: ['/usr/bin/id'] }, 'call-attachment-failure')
   assert.equal(result.outputMode, 'file-error')
   assert.equal(result.stdout, '')
   assert.match(result.deliveryError, /could not be delivered/)
@@ -302,7 +308,7 @@ test('rejected sudo password never dispatches the privileged command', async () 
   const result = await execution
   assert.equal(result.exitCode, '1')
   assert.equal(result.stdout, '')
-  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [['-n', '-v'], ['-S', '-p', '', '--', '/usr/bin/id']])
+  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [['-k', '-S', '-p', '', '--', '/usr/bin/id']])
   harness.cleanup()
 })
 

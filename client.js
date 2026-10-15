@@ -84,9 +84,9 @@ window.__ModuleLoader__.load({
         }
       }
 
-      let status = '等待 sudo 状态…'
-      if (stage === 'checking') status = '检查操作系统的 sudo 认证缓存…'
-      else if (stage === 'password') status = '认证已过期。请输入 sudo 密码以续期系统自己的短时凭证。'
+      let status = '准备本次 sudo 认证…'
+      if (stage === 'checking') status = '准备本次命令的 sudo 认证…'
+      else if (stage === 'password') status = '请输入本次命令的 sudo 密码；每条命令都需要重新输入。'
       else if (stage === 'receiving' || stage === 'submitted') status = '密码已一次性提交，正在执行命令。'
       else if (stage === 'executing') status = '命令正在执行。'
       else if (stage === 'closed') status = phase === 'result' ? '命令调用已结束。' : '请求已关闭、取消或超时。'
@@ -105,7 +105,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'submit', disabled: busy || !password, style: styles.button }, busy ? '提交中…' : '仅用于本次 sudo 认证'),
         ) : null,
         message ? h('p', { role: 'status' }, message) : null,
-        h('small', null, '密码仅经同源、已认证的页面通道提交给 Host；插件不保存密码。缓存有效期由系统 sudoers 的 timestamp_timeout 控制。'),
+        h('small', null, '密码仅经同源、已认证的页面通道提交给 Host；插件不保存密码。即使系统存在 sudo 缓存，本插件仍会要求每条命令单独输入。'),
       )
     }
 

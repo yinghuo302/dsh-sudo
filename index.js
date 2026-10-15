@@ -126,10 +126,8 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function runSudo(executable, args, cwd, signal, password, captureOutput = true) {
-    const outputCollect = captureOutput
-      ? { maxBytes: maxInlineOutputBytes, spill: { maxBytes: maxOutputFileBytes } }
-      : { maxBytes: 1024 }
+  async function runSudo(executable, args, cwd, signal, password) {
+    const outputCollect = { maxBytes: maxInlineOutputBytes, spill: { maxBytes: maxOutputFileBytes } }
     const handle = ctx.subprocess.spawn({
       argv: [executable, ...args],
       cwd,
@@ -163,7 +161,6 @@ export function apply(ctx, config = {}) {
       }
     }
     const outcome = await handle.done
-    if (!captureOutput) return { outcome, outputMode: 'inline', stdout: '', stderr: '', stdoutFile: null, stderrFile: null, totalOutputBytes: 0, outputTruncated: false, deliveryError: '' }
     const stdout = handle.collected.stdout?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
     const stderr = handle.collected.stderr?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
     const totalOutputBytes = stdout.nextOffset + stderr.nextOffset
@@ -273,7 +270,7 @@ export function apply(ctx, config = {}) {
   try {
     unregisterTool = ctx.tools.register({
     name: TOOL,
-    description: 'Run one sudo command after separate human approval. If the OS sudo timestamp is expired, enter the password only in the masked DSH tool card; never put it in arguments or chat. Output within the configured inline limit is returned directly; larger output is delivered as file attachments, subject to the per-stream file cap. The password is not persisted.',
+    description: 'Run one sudo command after separate human approval and fresh password entry for every invocation. Enter the password only in the masked DSH tool card; never put it in arguments or chat. Output within the configured inline limit is returned directly; larger output is delivered as file attachments, subject to the per-stream file cap. The password is not persisted.',
     parameters: {
       type: 'object',
       properties: {
@@ -351,23 +348,14 @@ export function apply(ctx, config = {}) {
       let password
       try {
         const executable = await ctx.subprocess.resolveExecutable(sudoPath, undefined, exec.signal)
-        // First use sudo's own timestamp. A live OS ticket avoids asking again;
-        // the plugin never retains a password or maintains an auth lease itself.
-        const cached = await runSudo(executable, ['-n', '-v'], cwd, exec.signal, undefined, false)
-        let result
-        if (cached.outcome.exitCode !== 0) {
-          password = await askForPassword(exec.callId, entry, exec.signal)
-          if (exec.signal?.aborted) throw new Error('sudo request cancelled before authentication.')
-          // Use the one-time password on the actual command invocation. A
-          // separate `sudo -v` followed by another sudo process can fail when
-          // this host's sudo ticket scope is not shared between child processes.
-          entry.stage = 'executing'
-          result = await runSudo(executable, ['-S', '-p', '', '--', ...argv], cwd, exec.signal, password)
-          password = undefined
-        } else {
-          entry.stage = 'executing'
-          result = await runSudo(executable, ['-n', '--', ...argv], cwd, exec.signal)
-        }
+        password = await askForPassword(exec.callId, entry, exec.signal)
+        if (exec.signal?.aborted) throw new Error('sudo request cancelled before authentication.')
+        entry.stage = 'executing'
+        // `-k` tells sudo to ignore any cached timestamp and authenticate for
+        // this invocation, so it cannot silently pass the supplied password
+        // through to the privileged command's stdin.
+        const result = await runSudo(executable, ['-k', '-S', '-p', '', '--', ...argv], cwd, exec.signal, password)
+        password = undefined
         return {
           outputMode: result.outputMode,
           stdout: result.stdout,
@@ -391,7 +379,7 @@ export function apply(ctx, config = {}) {
     },
     presentCall(args) {
       const command = Array.isArray(args.command) ? args.command.join(' ') : '(invalid command)'
-      return { card: 'terminal', title: `sudo ${command}`, description: 'Requires one-time approval; password prompt appears only when the sudo timestamp has expired.', cwd: args.cwd ?? defaultCwd }
+      return { card: 'terminal', title: `sudo ${command}`, description: 'Requires one-time approval and fresh sudo password entry for each command.', cwd: args.cwd ?? defaultCwd }
     },
     presentResult(_args, result) {
       if (result.content?.some((block) => block.type === 'file')) return undefined
