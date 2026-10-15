@@ -1,7 +1,5 @@
-import { createReadStream } from 'node:fs'
-import { unlink } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
+import { createPersistentSudoWorkers } from './persistent-sudo-worker.js'
 
 const TOOL = 'sudo_execute'
 const ROUTE = '/api/dsh-sudo/secret-v2'
@@ -82,6 +80,7 @@ export function apply(ctx, config = {}) {
   if (maxOutputFileBytes < maxInlineOutputBytes) {
     throw new Error('maxOutputFileBytes must be at least maxInlineOutputBytes')
   }
+  const persistentSudo = createPersistentSudoWorkers(ctx)
 
   // Drop the old volatile ciphertext from the profile's explicit override after
   // upgrade. Inspect only key presence; never read, log, or migrate its value.
@@ -98,100 +97,6 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  async function saveOutputFile(read, streamName, signal) {
-    if (read.nextOffset === 0) return { file: null, preview: '', truncated: false, deliveryError: false }
-    const completeName = `sudo-${streamName}.log`
-    const tailName = `sudo-${streamName}-tail-truncated.log`
-    try {
-      if (read.spillPath) {
-        // Subprocess spill files preserve the complete stream from byte zero,
-        // including the bytes that were initially held in the in-memory window.
-        try {
-          const file = await ctx.attachments.saveFileStream({
-            data: createReadStream(read.spillPath),
-            signal,
-            name: completeName,
-          })
-          return { file, preview: '', truncated: false, deliveryError: false }
-        } finally {
-          await unlink(read.spillPath).catch(() => {})
-        }
-      }
-      const file = await ctx.attachments.saveFile({
-        data: Buffer.from(read.text, 'utf8'),
-        name: read.lossy ? tailName : completeName,
-      })
-      return { file, preview: '', truncated: read.lossy, deliveryError: false }
-    } catch {
-      return { file: null, preview: '', truncated: true, deliveryError: true }
-    }
-  }
-
-  async function runSudo(executable, command, cwd, signal, password) {
-    const outputCollect = { maxBytes: maxInlineOutputBytes, spill: { maxBytes: maxOutputFileBytes } }
-    const helperNode = await ctx.subprocess.resolveExecutable(process.execPath, undefined, signal)
-    const helperPath = fileURLToPath(new URL('./sudo-once.js', import.meta.url))
-    const handle = ctx.subprocess.spawn({
-      argv: [helperNode, helperPath, JSON.stringify({ sudoPath: executable, command, cwd })],
-      cwd: process.cwd(),
-      stdio: { stdin: 'pipe', stdout: outputCollect, stderr: outputCollect },
-      graceMs: 2000,
-      signal,
-    })
-    const stdin = handle.stdin
-    if (!stdin) {
-      password.fill(0)
-      throw new Error('sudo helper input channel unavailable')
-    }
-    const line = Buffer.concat([password, Buffer.from('\n')])
-    password.fill(0)
-    try {
-      await new Promise((resolve, reject) => {
-        const onError = (error) => reject(error)
-        stdin.once('error', onError)
-        stdin.end(line, () => {
-          stdin.removeListener('error', onError)
-          resolve()
-        })
-      })
-    } finally {
-      line.fill(0)
-    }
-    const outcome = await handle.done
-    const stdout = handle.collected.stdout?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
-    const stderr = handle.collected.stderr?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
-    const totalOutputBytes = stdout.nextOffset + stderr.nextOffset
-    if (totalOutputBytes <= maxInlineOutputBytes && !stdout.lossy && !stderr.lossy) {
-      return {
-        outcome,
-        outputMode: 'inline',
-        stdout: stdout.text,
-        stderr: stderr.text,
-        stdoutFile: null,
-        stderrFile: null,
-        totalOutputBytes,
-        outputTruncated: false,
-        deliveryError: '',
-      }
-    }
-
-    const [stdoutArtifact, stderrArtifact] = await Promise.all([
-      saveOutputFile(stdout, 'stdout', signal),
-      saveOutputFile(stderr, 'stderr', signal),
-    ])
-    const deliveryFailed = stdoutArtifact.deliveryError || stderrArtifact.deliveryError
-    return {
-      outcome,
-      outputMode: deliveryFailed ? 'file-error' : 'files',
-      stdout: stdoutArtifact.preview,
-      stderr: stderrArtifact.preview,
-      stdoutFile: stdoutArtifact.file,
-      stderrFile: stderrArtifact.file,
-      totalOutputBytes,
-      outputTruncated: stdoutArtifact.truncated || stderrArtifact.truncated,
-      deliveryError: deliveryFailed ? 'One or more output files could not be delivered.' : '',
-    }
-  }
 
   function askForPassword(callId, entry, signal) {
     entry.stage = 'password'
@@ -267,7 +172,7 @@ export function apply(ctx, config = {}) {
   try {
     unregisterTool = ctx.tools.register({
     name: TOOL,
-    description: 'Run one sudo command after separate human approval and fresh password entry for every invocation. Enter the password only in the masked DSH tool card; never put it in arguments or chat. Output within the configured inline limit is returned directly; larger output is delivered as file attachments, subject to the per-stream file cap. The password is not persisted.',
+    description: 'Run one sudo command after separate human approval. If this Agent has no valid short-lived sudo authorization, the user must enter a password in the masked tool card; authorization is isolated to this Agent. Never put passwords in command arguments or chat. Output is inline up to the configured limit or delivered as bounded attachments. The password is not persisted.',
     parameters: {
       type: 'object',
       properties: {
@@ -342,31 +247,20 @@ export function apply(ctx, config = {}) {
 
       const entry = { stage: 'checking', resolve: undefined }
       pending.set(exec.callId, entry)
-      let password
       try {
         const executable = await ctx.subprocess.resolveExecutable(sudoPath, undefined, exec.signal)
-        password = await askForPassword(exec.callId, entry, exec.signal)
-        if (exec.signal?.aborted) throw new Error('sudo request cancelled before authentication.')
-        entry.stage = 'executing'
-        // A one-shot helper validates the password with sudo -k -S -v, then
-        // runs argv with sudo -n under the same parent PID. This forces fresh
-        // authentication without forwarding the password to command stdin.
-        const result = await runSudo(executable, argv, cwd, exec.signal, password)
-        password = undefined
-        return {
-          outputMode: result.outputMode,
-          stdout: result.stdout,
-          stderr: result.stderr,
-          stdoutFile: result.stdoutFile ? { attachmentId: result.stdoutFile.attachmentId, name: result.stdoutFile.name, bytes: result.stdoutFile.bytes } : null,
-          stderrFile: result.stderrFile ? { attachmentId: result.stderrFile.attachmentId, name: result.stderrFile.name, bytes: result.stderrFile.bytes } : null,
-          totalOutputBytes: result.totalOutputBytes,
-          outputTruncated: result.outputTruncated,
-          deliveryError: result.deliveryError,
-          exitCode: result.outcome.exitCode === null ? '' : String(result.outcome.exitCode),
-          signal: result.outcome.signal ?? '',
-        }
+        return await persistentSudo.execute(exec.agent, {
+          sudoPath: executable,
+          command: argv,
+          cwd,
+          maxInlineOutputBytes,
+          maxOutputFileBytes,
+        }, {
+          signal: exec.signal,
+          askForPassword: () => askForPassword(exec.callId, entry, exec.signal),
+          onExecuting: () => { entry.stage = 'executing' },
+        })
       } finally {
-        password?.fill(0)
         entry.reject?.(new Error('sudo password prompt was closed.'))
         entry.resolve = undefined
         entry.reject = undefined
@@ -376,7 +270,7 @@ export function apply(ctx, config = {}) {
     },
     presentCall(args) {
       const command = Array.isArray(args.command) ? args.command.join(' ') : '(invalid command)'
-      return { card: 'terminal', title: `sudo ${command}`, description: 'Requires one-time approval and fresh sudo password entry for each command.', cwd: args.cwd ?? defaultCwd }
+      return { card: 'terminal', title: `sudo ${command}`, description: 'Requires approval; the user will enter a password only if this Agent has no valid short-lived sudo authorization.', cwd: args.cwd ?? defaultCwd }
     },
     presentResult(_args, result) {
       if (result.content?.some((block) => block.type === 'file')) return undefined
@@ -398,9 +292,15 @@ export function apply(ctx, config = {}) {
       displayReason: { en: `Run sudo command: ${command}`, zh: `执行 sudo 命令：${command}` },
     }
   })
+  const unregisterAgentDisposed = ctx.on('agent/disposed', ({ agent }) => {
+    void persistentSudo.disposeOwner(agent).catch((error) => {
+      ctx.logger.warn(`dsh-sudo: could not dispose the Agent's persistent sudo helper: ${String(error)}`)
+    })
+  })
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     unregisterApproval()
+    unregisterAgentDisposed()
     unregisterTool()
     disposeRoute()
     for (const entry of pending.values()) {
@@ -410,6 +310,7 @@ export function apply(ctx, config = {}) {
       entry.reject = undefined
     }
     pending.clear()
+    await persistentSudo.dispose()
   })
 }
 

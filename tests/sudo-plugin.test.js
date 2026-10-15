@@ -3,9 +3,30 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { apply } from '../index.js'
 
-function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacyConfig = undefined, output = { stdout: 'root\n', stderr: '' }, maxInlineOutputBytes = 64 * 1024, maxOutputFileBytes = 20 * 1024 * 1024, attachmentFailure = false } = {}) {
+function workerFrame(type, payload) {
+  const frame = Buffer.alloc(5 + payload.length)
+  frame.writeUInt32BE(payload.length + 1, 0)
+  frame[4] = type
+  payload.copy(frame, 5)
+  return frame
+}
+function workerJson(stream, value) {
+  stream.write(workerFrame(1, Buffer.from(JSON.stringify(value))))
+}
+function workerOutput(stream, requestId, streamId, bytes) {
+  const id = Buffer.from(requestId)
+  const payload = Buffer.alloc(2 + id.length + bytes.length)
+  payload[0] = id.length
+  id.copy(payload, 1)
+  payload[1 + id.length] = streamId
+  bytes.copy(payload, 2 + id.length)
+  stream.write(workerFrame(3, payload))
+}
+
+function makeHarness({ connectionAllowed = true, passwordAccepted = true, timestampValid = false, legacyConfig = undefined, output = { stdout: 'root\n', stderr: '' }, maxInlineOutputBytes = 64 * 1024, maxOutputFileBytes = 20 * 1024 * 1024, attachmentFailure = false } = {}) {
   let tool
   let approvalListener
   let route
@@ -15,6 +36,7 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
   const helperRequests = []
   const passwordBytes = []
   const savedFiles = []
+  const agent = { id: 'agent-test' }
   let attachmentIndex = 0
   function saveFile(name, data) {
     const bytes = Buffer.from(data)
@@ -32,43 +54,87 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
       },
       spawn(spec) {
         spawns.push(spec)
-        assert.ok(spec.argv[1].endsWith('/sudo-once.js'))
-        const request = JSON.parse(spec.argv[2])
-        helperRequests.push(request)
-        const isTargetCommand = request.command.includes('/usr/bin/id') && passwordAccepted
-        const streamRead = (name) => {
-          if (!isTargetCommand) {
-            const text = !passwordAccepted && name === 'stderr' ? 'sudo password authentication failed.\n' : ''
-            return { text, nextOffset: Buffer.byteLength(text), lossy: false }
-          }
-          const value = output[name]
-          if (typeof value === 'string') return { text: value, nextOffset: Buffer.byteLength(value), lossy: false }
-          return value ?? { text: '', nextOffset: 0, lossy: false }
-        }
-        const stdout = streamRead('stdout')
-        const stderr = streamRead('stderr')
+        assert.ok(spec.argv[1].endsWith('/sudo-session-worker.js'))
+        assert.deepEqual(spec.stdio, { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' })
         let settle
         const done = new Promise((resolve) => { settle = resolve })
-        const stdin = spec.stdio.stdin === 'pipe' ? {
-          once() {}, removeListener() {},
-          end(chunk, callback) {
-            const bytes = Buffer.from(chunk)
-            passwordBytes.push(Buffer.from(bytes))
-            assert.deepEqual(bytes, Buffer.from('test-secret\n'))
-            bytes.fill(0)
-            callback()
-            settle({ exitCode: passwordAccepted ? 0 : 1, signal: null })
-          },
-        } : undefined
-        assert.equal(spec.stdio.stdout.maxBytes, maxInlineOutputBytes)
-        assert.equal(spec.stdio.stderr.maxBytes, maxInlineOutputBytes)
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const worker = { timestamp: timestampValid, request: undefined, input: Buffer.alloc(0), closed: false }
+        async function outputBytes(name) {
+          const value = output[name]
+          if (typeof value === 'string') return Buffer.from(value)
+          if (Buffer.isBuffer(value)) return Buffer.from(value)
+          if (value?.spillPath) return readFile(value.spillPath)
+          if (typeof value?.text === 'string') return Buffer.from(value.text)
+          return Buffer.alloc(0)
+        }
+        async function finishCommand(request) {
+          const stdoutData = await outputBytes('stdout')
+          const stderrData = await outputBytes('stderr')
+          for (let offset = 0; offset < stdoutData.length; offset += 32 * 1024) {
+            workerOutput(stdout, request.requestId, 0, stdoutData.subarray(offset, Math.min(offset + 32 * 1024, stdoutData.length)))
+          }
+          for (let offset = 0; offset < stderrData.length; offset += 32 * 1024) {
+            workerOutput(stdout, request.requestId, 1, stderrData.subarray(offset, Math.min(offset + 32 * 1024, stderrData.length)))
+          }
+          workerJson(stdout, { type: 'result', requestId: request.requestId, exitCode: 0, signal: null })
+          worker.request = undefined
+        }
+        async function acceptFrame(frame) {
+          const type = frame[0]
+          const payload = frame.subarray(1)
+          if (type === 1) {
+            const message = JSON.parse(payload.toString('utf8'))
+            if (message.type === 'execute') {
+              helperRequests.push(message)
+              worker.request = message
+              if (worker.timestamp) await finishCommand(message)
+              else workerJson(stdout, { type: 'password-needed', requestId: message.requestId })
+            } else if (message.type === 'cancel') {
+              workerJson(stdout, { type: 'result', requestId: message.requestId, cancelled: true, message: 'cancelled' })
+              worker.request = undefined
+            }
+          } else if (type === 2) {
+            const secret = Buffer.from(payload)
+            passwordBytes.push(Buffer.from(secret))
+            assert.equal(secret.toString('utf8'), 'test-secret')
+            secret.fill(0)
+            if (passwordAccepted && worker.request) {
+              worker.timestamp = true
+              await finishCommand(worker.request)
+            } else if (worker.request) {
+              workerJson(stdout, { type: 'result', requestId: worker.request.requestId, authFailed: true, exitCode: 1, signal: null, message: 'sudo password authentication failed.' })
+              worker.request = undefined
+            }
+          }
+          frame.fill(0)
+        }
+        let inputBuffer = Buffer.alloc(0)
+        stdin.on('data', (chunk) => {
+          inputBuffer = Buffer.concat([inputBuffer, chunk])
+          while (inputBuffer.length >= 5) {
+            const size = inputBuffer.readUInt32BE(0)
+            if (inputBuffer.length < size + 4) break
+            const frame = Buffer.from(inputBuffer.subarray(4, size + 4))
+            const remaining = Buffer.from(inputBuffer.subarray(size + 4))
+            inputBuffer.fill(0)
+            inputBuffer = remaining
+            void acceptFrame(frame)
+          }
+        })
         return {
           stdin,
+          stdout,
           done,
-          collected: {
-            stdout: { readFrom() { return stdout } },
-            stderr: { readFrom() { return stderr } },
+          terminate() {
+            if (worker.closed) return
+            worker.closed = true
+            stdin.destroy()
+            stdout.end()
+            settle({ exitCode: null, signal: 'SIGTERM' })
           },
+          waitForExit() { return done },
         }
       },
     },
@@ -91,7 +157,11 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
     },
     logger: { warn() {} },
     webServer: { register(value) { route = value; return () => {} } },
-    on(name, listener) { assert.equal(name, 'tools/pre-execute'); approvalListener = listener; return () => {} },
+    on(name, listener) {
+      if (name === 'tools/pre-execute') { approvalListener = listener; return () => {} }
+      if (name === 'agent/disposed') return () => {}
+      throw new Error(`unexpected event registration: ${name}`)
+    },
     effect(setup) { cleanup = setup() },
   }
   const volatile = (value) => ({ get: () => value })
@@ -103,6 +173,7 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
     tool,
     get approvalListener() { return approvalListener },
     get route() { return route },
+    agent,
     spawns,
     helperRequests,
     passwordBytes,
@@ -134,10 +205,18 @@ async function getState(harness, callId) {
   await harness.route.handler(request('GET', callId), res)
   return { status: res.status, ...JSON.parse(res.body) }
 }
+async function waitForState(harness, callId, expected) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const value = await getState(harness, callId)
+    if (value.state === expected) return value
+    if (value.state === 'closed') throw new Error(`sudo call ${callId} closed before ${expected}`)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(`sudo call ${callId} did not reach ${expected}`)
+}
 async function executeWithPassword(harness, args, callId, password = 'test-secret') {
-  const execution = harness.tool.execute(args, { callId, signal: new AbortController().signal })
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.equal((await getState(harness, callId)).state, 'password')
+  const execution = harness.tool.execute(args, { callId, signal: new AbortController().signal, agent: harness.agent })
+  await waitForState(harness, callId, 'password')
   const response = responseCapture()
   await harness.route.handler(request('POST', callId, Buffer.from(password)), response)
   assert.equal(response.status, 200)
@@ -148,7 +227,7 @@ test('upgrade removes the obsolete ciphertext key without reading or logging its
   const harness = makeHarness({ legacyConfig: { sudoPasswordCiphertext: 'opaque-ciphertext', sudoPath: 'sudo' } })
   await new Promise((resolve) => setImmediate(resolve))
   assert.deepEqual(harness.legacyConfig, { sudoPath: 'sudo' })
-  harness.cleanup()
+  await harness.cleanup()
 })
 
 test('tool registration failure cleans up the already registered password route', () => {
@@ -178,15 +257,14 @@ test('separate one-time approval is required for sudo tool dispatch', async () =
   const decision = harness.approvalListener({ name: 'sudo_execute', arguments: args }, async () => ({ kind: 'allow' }))
   assert.equal(decision.kind, 'ask')
   assert.match(decision.reason, /id/)
-  harness.cleanup()
+  await harness.cleanup()
 })
 
-test('valid password runs the approved command directly and is never persisted or returned', async () => {
+test('password reaches only the persistent auth worker, never argv or command stdin', async () => {
   const harness = makeHarness()
   const callId = 'call-test-1'
-  const execution = harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, { callId, signal: new AbortController().signal })
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.equal((await getState(harness, callId)).state, 'password')
+  const execution = harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, { callId, signal: new AbortController().signal, agent: harness.agent })
+  await waitForState(harness, callId, 'password')
 
   const postRes = responseCapture()
   await harness.route.handler(request('POST', callId, Buffer.from('test-secret')), postRes)
@@ -204,39 +282,49 @@ test('valid password runs the approved command directly and is never persisted o
   assert.equal(JSON.stringify(result).includes('test-secret'), false)
   assert.equal(harness.spawns.some(({ argv }) => argv.includes('/bin/sh')), false)
   assert.equal(harness.helperRequests.length, 1)
-  assert.deepEqual(harness.helperRequests[0], {
-    sudoPath: '/usr/bin/sudo', command: ['/usr/bin/id', '-un'], cwd: '/tmp',
-  })
+  assert.equal(harness.helperRequests[0].sudoPath, '/usr/bin/sudo')
+  assert.deepEqual(harness.helperRequests[0].command, ['/usr/bin/id', '-un'])
+  assert.equal(harness.helperRequests[0].cwd, '/tmp')
   assert.equal(JSON.stringify(harness.helperRequests).includes('test-secret'), false)
   assert.equal(harness.passwordBytes.length, 1)
-  assert.equal(harness.passwordBytes[0].toString(), 'test-secret\n')
-  harness.cleanup()
+  assert.equal(harness.passwordBytes[0].toString(), 'test-secret')
+  await harness.cleanup()
 })
 
-test('every invocation asks for a fresh password, even after a successful previous command', async () => {
+test('one Agent reuses its helper-owned sudo timestamp across tool calls', async () => {
   const harness = makeHarness()
-  async function run(callId) {
-    const execution = harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, { callId, signal: new AbortController().signal })
-    await new Promise((resolve) => setImmediate(resolve))
-    assert.equal((await getState(harness, callId)).state, 'password')
-    const response = responseCapture()
-    await harness.route.handler(request('POST', callId, Buffer.from('test-secret')), response)
-    assert.equal(response.status, 200)
-    return execution
-  }
-
-  const first = await run('call-fresh-password-1')
-  assert.equal((await first).exitCode, '0')
-  const second = await run('call-fresh-password-2')
-  assert.equal((await second).exitCode, '0')
-  assert.equal(harness.passwordBytes.length, 2)
+  const first = await executeWithPassword(harness, { command: ['/usr/bin/id', '-un'] }, 'call-cache-first')
+  assert.equal(first.exitCode, '0')
+  const second = await harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, {
+    callId: 'call-cache-second', signal: new AbortController().signal, agent: harness.agent,
+  })
+  assert.equal(second.exitCode, '0')
+  assert.equal(harness.passwordBytes.length, 1)
+  assert.equal(harness.spawns.length, 1)
   assert.equal(harness.helperRequests.length, 2)
   assert.deepEqual(harness.helperRequests.map(({ command }) => command), [
     ['/usr/bin/id', '-un'],
     ['/usr/bin/id', '-un'],
   ])
-  assert.equal(JSON.stringify(harness.helperRequests).includes('test-secret'), false)
-  harness.cleanup()
+  await harness.cleanup()
+})
+
+test('different Agents receive separate persistent sudo helpers and timestamps', async () => {
+  const harness = makeHarness()
+  const first = await executeWithPassword(harness, { command: ['/usr/bin/id', '-un'] }, 'call-agent-one')
+  assert.equal(first.exitCode, '0')
+  const secondAgent = { id: 'agent-two' }
+  const secondExecution = harness.tool.execute({ command: ['/usr/bin/id', '-un'] }, {
+    callId: 'call-agent-two', signal: new AbortController().signal, agent: secondAgent,
+  })
+  await waitForState(harness, 'call-agent-two', 'password')
+  const response = responseCapture()
+  await harness.route.handler(request('POST', 'call-agent-two', Buffer.from('test-secret')), response)
+  assert.equal(response.status, 200)
+  assert.equal((await secondExecution).exitCode, '0')
+  assert.equal(harness.passwordBytes.length, 2)
+  assert.equal(harness.spawns.length, 2)
+  await harness.cleanup()
 })
 
 test('the combined default inline output limit is 64 KiB and can be raised in configuration', async () => {
@@ -246,7 +334,7 @@ test('the combined default inline output limit is 64 KiB and can be raised in co
   assert.equal(result.outputMode, 'inline')
   assert.equal(result.totalOutputBytes, 64 * 1024)
   assert.equal(harness.savedFiles.length, 0)
-  harness.cleanup()
+  await harness.cleanup()
 
   const raised = makeHarness({ maxInlineOutputBytes: 128 * 1024, output: { stdout: 'y'.repeat(70 * 1024), stderr: '' } })
   const raisedResult = await executeWithPassword(raised, { command: ['/usr/bin/id'] }, 'call-inline-raised')
@@ -277,32 +365,35 @@ test('output over the inline limit attaches the complete stream from byte zero, 
     assert.deepEqual(deliveredOutput, fullOutput)
     assert.deepEqual(deliveredOutput.subarray(0, streamHeader.length), streamHeader)
     assert.equal(result.outputTruncated, false)
-    await assert.rejects(readFile(spillPath), { code: 'ENOENT' })
+    assert.deepEqual(await readFile(spillPath), fullOutput)
     const blocks = harness.tool.output.render({}, result)
     assert.equal(blocks.filter((block) => block.type === 'file').length, 2)
     assert.equal(harness.tool.presentResult({}, { content: blocks }), undefined)
   } finally {
-    harness.cleanup()
+    await harness.cleanup()
     await rm(directory, { recursive: true, force: true })
   }
 })
 
-test('output beyond the per-stream file cap marks the delivered tail as truncated', async () => {
+test('output beyond the per-stream file cap marks and preserves the exact chronological tail', async () => {
+  const fullOutput = Buffer.alloc(70 * 1024)
+  for (let i = 0; i < fullOutput.length; i++) fullOutput[i] = i % 251
   const harness = makeHarness({
-    output: { stdout: { text: 'tail-only', nextOffset: 21 * 1024 * 1024, lossy: true }, stderr: '' },
+    maxOutputFileBytes: 64 * 1024,
+    output: { stdout: fullOutput, stderr: '' },
   })
   const result = await executeWithPassword(harness, { command: ['/usr/bin/id'] }, 'call-file-cap')
   assert.equal(result.outputMode, 'files')
   assert.equal(result.outputTruncated, true)
   assert.equal(result.stdoutFile.name, 'sudo-stdout-tail-truncated.log')
-  assert.equal(harness.savedFiles[0].data.toString(), 'tail-only')
-  harness.cleanup()
+  assert.deepEqual(harness.savedFiles[0].data, fullOutput.subarray(fullOutput.length - 64 * 1024))
+  await harness.cleanup()
 })
 
 test('attachment failure returns a bounded error summary instead of overflowing inline output', async () => {
   const harness = makeHarness({
     attachmentFailure: true,
-    output: { stdout: { text: 'tail'.repeat(1000), nextOffset: 70 * 1024, lossy: true }, stderr: '' },
+    output: { stdout: 't'.repeat(70 * 1024), stderr: '' },
   })
   const result = await executeWithPassword(harness, { command: ['/usr/bin/id'] }, 'call-attachment-failure')
   assert.equal(result.outputMode, 'file-error')
@@ -312,14 +403,14 @@ test('attachment failure returns a bounded error summary instead of overflowing 
   const blocks = harness.tool.output.render({}, result)
   assert.equal(blocks.filter((block) => block.type === 'file').length, 0)
   assert.ok(Buffer.byteLength(blocks[0].text) < 1024)
-  harness.cleanup()
+  await harness.cleanup()
 })
 
 test('rejected sudo password never dispatches the privileged command', async () => {
   const harness = makeHarness({ passwordAccepted: false })
   const callId = 'call-bad-password'
-  const execution = harness.tool.execute({ command: ['/usr/bin/id'] }, { callId, signal: new AbortController().signal })
-  await new Promise((resolve) => setImmediate(resolve))
+  const execution = harness.tool.execute({ command: ['/usr/bin/id'] }, { callId, signal: new AbortController().signal, agent: harness.agent })
+  await waitForState(harness, callId, 'password')
   const response = responseCapture()
   await harness.route.handler(request('POST', callId, Buffer.from('test-secret')), response)
   assert.equal(response.status, 200)
@@ -328,17 +419,17 @@ test('rejected sudo password never dispatches the privileged command', async () 
   assert.equal(result.stdout, '')
   assert.equal(harness.helperRequests.length, 1)
   assert.deepEqual(harness.helperRequests[0].command, ['/usr/bin/id'])
-  harness.cleanup()
+  await harness.cleanup()
 })
 
 test('untrusted requests cannot poll or submit a pending password', async () => {
   const harness = makeHarness({ connectionAllowed: false })
   const callId = 'call-denied'
-  const pendingExecution = harness.tool.execute({ command: ['/usr/bin/id'] }, { callId, signal: new AbortController().signal })
+  const pendingExecution = harness.tool.execute({ command: ['/usr/bin/id'] }, { callId, signal: new AbortController().signal, agent: harness.agent })
   await new Promise((resolve) => setImmediate(resolve))
   const res = responseCapture()
   await harness.route.handler({ ...request('GET', callId), headers: { origin: 'http://localhost', host: 'localhost' } }, res)
   assert.equal(res.status, 401)
-  harness.cleanup()
+  await harness.cleanup()
   await assert.rejects(pendingExecution)
 })

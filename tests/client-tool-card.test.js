@@ -154,7 +154,8 @@ test('Client manifest includes plugin settings dependencies and the matching row
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.equal(manifest.dsh.client.platform, 'web')
-  assert.ok(manifest.files.includes('sudo-once.js'))
+  assert.ok(manifest.files.includes('persistent-sudo-worker.js'))
+  assert.ok(manifest.files.includes('sudo-session-worker.js'))
   for (const dependency of [
     '@deepseek-ai/dsh-client-locale',
     '@deepseek-ai/dsh-client-ui-settings',
