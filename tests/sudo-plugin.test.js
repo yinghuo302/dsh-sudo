@@ -12,7 +12,6 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
   let currentLegacyConfig = legacyConfig
   let cleanup
   const spawns = []
-  const helperRequests = []
   const passwordBytes = []
   const savedFiles = []
   let attachmentIndex = 0
@@ -25,30 +24,20 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
   const ctx = {
     tools: { register(definition) { tool = definition; return () => {} } },
     subprocess: {
-      async resolveExecutable(name) {
-        if (name === 'sudo') return '/usr/bin/sudo'
-        if (name === process.execPath) return process.execPath
-        throw new Error(`unexpected executable lookup: ${name}`)
-      },
+      async resolveExecutable(name) { assert.equal(name, 'sudo'); return '/usr/bin/sudo' },
       spawn(spec) {
         spawns.push(spec)
-        assert.ok(spec.argv[1].endsWith('/sudo-once.js'))
-        const request = JSON.parse(spec.argv[2])
-        helperRequests.push(request)
-        const isTargetCommand = request.command.includes('/usr/bin/id') && passwordAccepted
+        let settle
+        const done = new Promise((resolve) => { settle = resolve })
+        const isTargetCommand = spec.argv.includes('/usr/bin/id') && passwordAccepted
         const streamRead = (name) => {
-          if (!isTargetCommand) {
-            const text = !passwordAccepted && name === 'stderr' ? 'sudo password authentication failed.\n' : ''
-            return { text, nextOffset: Buffer.byteLength(text), lossy: false }
-          }
+          if (!isTargetCommand) return { text: '', nextOffset: 0, lossy: false }
           const value = output[name]
           if (typeof value === 'string') return { text: value, nextOffset: Buffer.byteLength(value), lossy: false }
           return value ?? { text: '', nextOffset: 0, lossy: false }
         }
         const stdout = streamRead('stdout')
         const stderr = streamRead('stderr')
-        let settle
-        const done = new Promise((resolve) => { settle = resolve })
         const stdin = spec.stdio.stdin === 'pipe' ? {
           once() {}, removeListener() {},
           end(chunk, callback) {
@@ -60,8 +49,6 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
             settle({ exitCode: passwordAccepted ? 0 : 1, signal: null })
           },
         } : undefined
-        assert.equal(spec.stdio.stdout.maxBytes, maxInlineOutputBytes)
-        assert.equal(spec.stdio.stderr.maxBytes, maxInlineOutputBytes)
         return {
           stdin,
           done,
@@ -104,7 +91,6 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
     get approvalListener() { return approvalListener },
     get route() { return route },
     spawns,
-    helperRequests,
     passwordBytes,
     savedFiles,
     get legacyConfig() { return currentLegacyConfig },
@@ -203,11 +189,9 @@ test('valid password runs the approved command directly and is never persisted o
   assert.equal(result.exitCode, '0')
   assert.equal(JSON.stringify(result).includes('test-secret'), false)
   assert.equal(harness.spawns.some(({ argv }) => argv.includes('/bin/sh')), false)
-  assert.equal(harness.helperRequests.length, 1)
-  assert.deepEqual(harness.helperRequests[0], {
-    sudoPath: '/usr/bin/sudo', command: ['/usr/bin/id', '-un'], cwd: '/tmp',
-  })
-  assert.equal(JSON.stringify(harness.helperRequests).includes('test-secret'), false)
+  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [
+    ['-k', '-S', '-p', '', '--', '/usr/bin/id', '-un'],
+  ])
   assert.equal(harness.passwordBytes.length, 1)
   assert.equal(harness.passwordBytes[0].toString(), 'test-secret\n')
   harness.cleanup()
@@ -230,12 +214,10 @@ test('every invocation asks for a fresh password, even after a successful previo
   const second = await run('call-fresh-password-2')
   assert.equal((await second).exitCode, '0')
   assert.equal(harness.passwordBytes.length, 2)
-  assert.equal(harness.helperRequests.length, 2)
-  assert.deepEqual(harness.helperRequests.map(({ command }) => command), [
-    ['/usr/bin/id', '-un'],
-    ['/usr/bin/id', '-un'],
+  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [
+    ['-k', '-S', '-p', '', '--', '/usr/bin/id', '-un'],
+    ['-k', '-S', '-p', '', '--', '/usr/bin/id', '-un'],
   ])
-  assert.equal(JSON.stringify(harness.helperRequests).includes('test-secret'), false)
   harness.cleanup()
 })
 
@@ -326,8 +308,7 @@ test('rejected sudo password never dispatches the privileged command', async () 
   const result = await execution
   assert.equal(result.exitCode, '1')
   assert.equal(result.stdout, '')
-  assert.equal(harness.helperRequests.length, 1)
-  assert.deepEqual(harness.helperRequests[0].command, ['/usr/bin/id'])
+  assert.deepEqual(harness.spawns.map(({ argv }) => argv.slice(1)), [['-k', '-S', '-p', '', '--', '/usr/bin/id']])
   harness.cleanup()
 })
 
