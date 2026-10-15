@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs'
 import { unlink } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 
 const TOOL = 'sudo_execute'
@@ -126,39 +127,35 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function runSudo(executable, args, cwd, signal, password) {
+  async function runSudo(executable, command, cwd, signal, password) {
     const outputCollect = { maxBytes: maxInlineOutputBytes, spill: { maxBytes: maxOutputFileBytes } }
+    const helperNode = await ctx.subprocess.resolveExecutable(process.execPath, undefined, signal)
+    const helperPath = fileURLToPath(new URL('./sudo-once.js', import.meta.url))
     const handle = ctx.subprocess.spawn({
-      argv: [executable, ...args],
-      cwd,
-      stdio: {
-        stdin: password !== undefined ? 'pipe' : 'ignore',
-        stdout: outputCollect,
-        stderr: outputCollect,
-      },
+      argv: [helperNode, helperPath, JSON.stringify({ sudoPath: executable, command, cwd })],
+      cwd: process.cwd(),
+      stdio: { stdin: 'pipe', stdout: outputCollect, stderr: outputCollect },
       graceMs: 2000,
       signal,
     })
-    if (password !== undefined) {
-      const stdin = handle.stdin
-      if (!stdin) {
-        password.fill(0)
-        throw new Error('sudo password input channel unavailable')
-      }
-      const line = Buffer.concat([password, Buffer.from('\n')])
+    const stdin = handle.stdin
+    if (!stdin) {
       password.fill(0)
-      try {
-        await new Promise((resolve, reject) => {
-          const onError = (error) => reject(error)
-          stdin.once('error', onError)
-          stdin.end(line, () => {
-            stdin.removeListener('error', onError)
-            resolve()
-          })
+      throw new Error('sudo helper input channel unavailable')
+    }
+    const line = Buffer.concat([password, Buffer.from('\n')])
+    password.fill(0)
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (error) => reject(error)
+        stdin.once('error', onError)
+        stdin.end(line, () => {
+          stdin.removeListener('error', onError)
+          resolve()
         })
-      } finally {
-        line.fill(0)
-      }
+      })
+    } finally {
+      line.fill(0)
     }
     const outcome = await handle.done
     const stdout = handle.collected.stdout?.readFrom(0) ?? { text: '', nextOffset: 0, lossy: false }
@@ -351,10 +348,10 @@ export function apply(ctx, config = {}) {
         password = await askForPassword(exec.callId, entry, exec.signal)
         if (exec.signal?.aborted) throw new Error('sudo request cancelled before authentication.')
         entry.stage = 'executing'
-        // `-k` tells sudo to ignore any cached timestamp and authenticate for
-        // this invocation, so it cannot silently pass the supplied password
-        // through to the privileged command's stdin.
-        const result = await runSudo(executable, ['-k', '-S', '-p', '', '--', ...argv], cwd, exec.signal, password)
+        // A one-shot helper validates the password with sudo -k -S -v, then
+        // runs argv with sudo -n under the same parent PID. This forces fresh
+        // authentication without forwarding the password to command stdin.
+        const result = await runSudo(executable, argv, cwd, exec.signal, password)
         password = undefined
         return {
           outputMode: result.outputMode,
