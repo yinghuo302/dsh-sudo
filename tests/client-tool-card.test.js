@@ -63,14 +63,19 @@ test('Client registers the password confirmation and reject card plus a Plugin M
   const toolSlot = slots.find(({ options }) => options.name === 'tool.call.toolview')
   assert.deepEqual(toolSlot.options, { name: 'tool.call.toolview', key: 'sudo_execute' })
   react.reset(true)
-  const tree = toolSlot.component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"]}' } })
+  const tree = toolSlot.component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"],"description":"Show the current identity."}' } })
   const nodes = collect(tree)
   assert.ok(nodes.some((node) => node.type === 'pre' && node.children[0] === 'id -un'))
   assert.ok(!nodes.some((node) => node.type === 'input' && node.props.type === 'password'))
 
   react.reset(true)
-  react.seed(['password', '', '', false])
-  const passwordView = collect(toolSlot.component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"]}' } }))
+  react.seed(['password', '', '', false, {
+    enabled: true, status: 'approved', risk: 'medium', decision: 'allow',
+    reason: 'The command makes a bounded system change.', provider: 'test-provider', model: 'reviewer',
+  }])
+  const passwordView = collect(toolSlot.component({ phase: 'start', callId: 'call-1', block: { argsRaw: '{"command":["id","-un"],"description":"Show the current identity."}' } }))
+  assert.ok(passwordView.some((node) => node.type === 'p' && node.children[1] === 'Show the current identity.'))
+  assert.ok(passwordView.some((node) => node.type === 'p' && node.props.role === 'status' && String(node.children[0]).includes('LLM 风险评审：中风险。')))
   const reject = passwordView.find((node) => node.type === 'button' && node.children[0] === '拒绝执行')
   assert.ok(reject)
   assert.equal(reject.props.type, 'button')
@@ -98,14 +103,14 @@ test('Client registers the password confirmation and reject card plus a Plugin M
   assert.deepEqual(Object.keys(localeCalls[0].dictionaries.en), Object.keys(localeCalls[0].dictionaries.zh))
 })
 
-test('Plugin settings save both output caps through the Host form with its revision', async () => {
+test('Plugin settings save output caps and the LLM risk review switch with its revision', async () => {
   const { slots, react, injected } = setupPlugin()
   const settings = slots.find(({ options }) => options.name === 'plugins.row.config').component
   const writes = []
   const form = {
     state: {
       status: 'ready',
-      value: { maxInlineOutputBytes: 65536, maxOutputFileBytes: 20971520 },
+      value: { maxInlineOutputBytes: 65536, maxOutputFileBytes: 20971520, llmRiskReviewEnabled: true },
       revision: 12,
       writable: true,
       mode: 'host',
@@ -119,10 +124,14 @@ test('Plugin settings save both output caps through the Host form with its revis
     .props.onChange({ target: { value: '131072' } })
   nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-output-file-bytes')
     .props.onChange({ target: { value: '52428800' } })
+  const riskSwitch = nodes.find((node) => node.props.id === 'sudo-llm-risk-review')
+  assert.equal(riskSwitch.props.role, 'switch')
+  assert.equal(riskSwitch.props['aria-checked'], true)
+  riskSwitch.props.onClick()
 
   react.reset()
   nodes = collect(settings({ view: 'page', form, t: injected.t }))
-  const save = nodes.find((node) => node.type === 'button')
+  const save = nodes.find((node) => node.type === 'button' && node.children[0] === 'save')
   assert.equal(save.props.disabled, false)
   await save.props.onClick()
   assert.deepEqual(writes, [{
@@ -130,6 +139,7 @@ test('Plugin settings save both output caps through the Host form with its revis
     ops: [
       { op: 'set', path: ['maxInlineOutputBytes'], value: 131072 },
       { op: 'set', path: ['maxOutputFileBytes'], value: 52428800 },
+      { op: 'set', path: ['llmRiskReviewEnabled'], value: false },
     ],
   }])
 })
@@ -141,7 +151,7 @@ test('Plugin settings reject an attachment cap smaller than the inline cap', asy
   const form = {
     state: {
       status: 'ready',
-      value: { maxInlineOutputBytes: 65536, maxOutputFileBytes: 20971520 },
+      value: { maxInlineOutputBytes: 65536, maxOutputFileBytes: 20971520, llmRiskReviewEnabled: true },
       revision: 1,
       writable: true,
       mode: 'host',
@@ -155,7 +165,7 @@ test('Plugin settings reject an attachment cap smaller than the inline cap', asy
     .props.onChange({ target: { value: '32768' } })
   react.reset()
   nodes = collect(settings({ view: 'page', form, t: injected.t }))
-  const save = nodes.find((node) => node.type === 'button')
+  const save = nodes.find((node) => node.type === 'button' && node.children[0] === 'save')
   assert.equal(save.props.disabled, true)
   assert.ok(nodes.some((node) => node.props.role === 'alert'))
   await save.props.onClick()
@@ -168,6 +178,7 @@ test('password stays out of configuration, question APIs, and session prompt tex
   assert.match(source, /application\/octet-stream/)
   assert.match(source, /credentials: 'same-origin'/)
   assert.match(source, /type: 'password'/)
+  assert.doesNotMatch(source, /即使系统存在 sudo 缓存，本插件仍会要求每条命令单独输入/)
 })
 
 test('Client manifest includes plugin settings dependencies and the matching row id', async () => {

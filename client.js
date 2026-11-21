@@ -25,11 +25,13 @@ window.__ModuleLoader__.load({
       const [password, setPassword] = React.useState('')
       const [message, setMessage] = React.useState('')
       const [busy, setBusy] = React.useState(false)
+      const [riskReview, setRiskReview] = React.useState(null)
 
       React.useEffect(() => {
         if (!active || !callId) {
           setStage('closed')
           setPassword('')
+          setRiskReview(null)
           return undefined
         }
         let stopped = false
@@ -46,7 +48,10 @@ window.__ModuleLoader__.load({
             if (response.status === 404) { setStage('closed'); setPassword(''); return }
             if (!response.ok) { setMessage('无法连接已认证的 Host 通道。'); return }
             const result = await response.json()
-            if (!stopped) setStage(result.state || 'closed')
+            if (!stopped) {
+              setStage(result.state || 'closed')
+              setRiskReview(result.riskReview ?? null)
+            }
           } catch {
             if (!stopped) setMessage('Host 安全通道暂时不可用。')
           } finally {
@@ -108,17 +113,22 @@ window.__ModuleLoader__.load({
       }
 
       let status = '准备本次 sudo 认证…'
-      if (stage === 'checking') status = '准备本次命令的 sudo 认证…'
+      if (stage === 'reviewing') status = '正在使用当前会话模型审查命令风险…'
+      else if (stage === 'checking') status = '准备本次命令的 sudo 认证…'
       else if (stage === 'password') status = '请输入本次命令的 sudo 密码，或点击“拒绝执行”。每条命令都需要重新输入。'
       else if (stage === 'receiving' || stage === 'submitted') status = '密码已一次性提交，正在执行命令。'
       else if (stage === 'executing') status = '命令正在执行。'
       else if (stage === 'closed') status = phase === 'result' ? '命令调用已结束。' : '请求已关闭、取消或超时。'
 
       const command = Array.isArray(args.command) ? args.command.join(' ') : '(参数不可用)'
+      const description = typeof args.description === 'string' ? args.description : '(缺少命令作用说明)'
+      const riskLabel = riskReview?.risk === 'low' ? '低风险' : riskReview?.risk === 'medium' ? '中风险' : riskReview?.risk === 'high' ? '高风险' : ''
       return h('section', { style: { padding: 12, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 8, marginTop: 8, color: 'var(--dsw-alias-label-primary)' } },
         h('strong', null, 'sudo_execute · 密码卡确认本次命令'),
         h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '8px 0' } }, command),
+        h('p', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '6px 0' } }, h('strong', null, '命令作用：'), description),
         h('p', { role: 'status' }, status),
+        riskReview?.status === 'approved' ? h('p', { role: 'status', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '6px 0', color: 'var(--dsw-alias-label-secondary)' } }, `LLM 风险评审：${riskLabel}。${riskReview.reason}`) : null,
         active && stage === 'password' ? h('form', { onSubmit: submit },
           h('label', { htmlFor: `sudo-password-${callId}` }, 'sudo 密码'),
           h('input', {
@@ -131,7 +141,6 @@ window.__ModuleLoader__.load({
           ),
         ) : null,
         message ? h('p', { role: 'status' }, message) : null,
-        h('small', null, '密码仅经同源、已认证的页面通道提交给 Host；插件不保存密码。即使系统存在 sudo 缓存，本插件仍会要求每条命令单独输入。'),
       )
     }
 
@@ -141,12 +150,16 @@ window.__ModuleLoader__.load({
     const DEFAULT_INLINE_OUTPUT_BYTES = 64 * 1024
     const DEFAULT_MAX_OUTPUT_FILE_BYTES = 20 * 1024 * 1024
     const en = {
-      title: 'Sudo output limits',
-      summary: 'Set how much sudo output is returned inline and how much can be delivered as files.',
+      title: 'Sudo settings',
+      summary: 'Configure LLM command risk review and sudo output limits.',
       inlineLabel: 'Inline output limit (bytes)',
       inlineHint: 'Combined stdout and stderr. Range: 1,024–1,048,576 bytes. Default: 65,536 (64 KiB).',
       fileLabel: 'Attachment limit per stream (bytes)',
       fileHint: 'Applied separately to stdout and stderr. Range: 65,536–104,857,600 bytes. Must be at least the inline limit. Default: 20 MiB.',
+      riskReviewLabel: 'LLM command risk review',
+      riskReviewHint: 'Uses the active session model. The command, description, and working directory are sent to that provider; high-risk, denied, or failed reviews block sudo. This is a heuristic and the password is still required.',
+      enabled: 'Enabled',
+      disabled: 'Disabled',
       save: 'Save settings',
       saved: 'Output limits saved.',
       saveFailed: 'Could not save the settings. Check that this profile allows configuration changes.',
@@ -157,12 +170,16 @@ window.__ModuleLoader__.load({
       readOnly: 'This profile does not allow configuration changes.',
     }
     const zh = {
-      title: 'sudo 输出限制',
-      summary: '设置 sudo 输出的内联返回阈值和附件上限。',
+      title: 'sudo 设置',
+      summary: '配置 LLM 命令风险审查和 sudo 输出限制。',
       inlineLabel: '内联输出上限（字节）',
       inlineHint: 'stdout 与 stderr 合计。范围：1,024–1,048,576 字节。默认：65,536（64 KiB）。',
       fileLabel: '每个输出流的附件上限（字节）',
       fileHint: '分别限制 stdout 和 stderr。范围：65,536–104,857,600 字节，且必须不小于内联上限。默认：20 MiB。',
+      riskReviewLabel: '启用 LLM 命令风险审查',
+      riskReviewHint: '使用当前会话模型审查命令。命令参数、作用说明和工作目录会发送给该模型提供方；高风险、拒绝或审查失败都会阻止 sudo。此审查是启发式判断，仍需输入密码确认。',
+      enabled: '已启用',
+      disabled: '已关闭',
       save: '保存设置',
       saved: '输出限制已保存。',
       saveFailed: '无法保存设置，请检查当前 profile 是否允许修改配置。',
@@ -190,6 +207,7 @@ window.__ModuleLoader__.load({
       const values = state?.value || {}
       const [inlineValue, setInlineValue] = React.useState(String(values.maxInlineOutputBytes ?? DEFAULT_INLINE_OUTPUT_BYTES))
       const [fileValue, setFileValue] = React.useState(String(values.maxOutputFileBytes ?? DEFAULT_MAX_OUTPUT_FILE_BYTES))
+      const [riskReviewEnabled, setRiskReviewEnabled] = React.useState(values.llmRiskReviewEnabled !== false)
       const [saving, setSaving] = React.useState(false)
       const [message, setMessage] = React.useState('')
       const [error, setError] = React.useState(false)
@@ -198,7 +216,8 @@ window.__ModuleLoader__.load({
         if (state?.status !== 'ready') return
         setInlineValue(String(values.maxInlineOutputBytes ?? DEFAULT_INLINE_OUTPUT_BYTES))
         setFileValue(String(values.maxOutputFileBytes ?? DEFAULT_MAX_OUTPUT_FILE_BYTES))
-      }, [state?.status, state?.revision, values.maxInlineOutputBytes, values.maxOutputFileBytes])
+        setRiskReviewEnabled(values.llmRiskReviewEnabled !== false)
+      }, [state?.status, state?.revision, values.maxInlineOutputBytes, values.maxOutputFileBytes, values.llmRiskReviewEnabled])
 
       if (props.view === 'summary') return t('summary')
       if (!form || state?.status === 'unavailable') return h('p', { role: 'status' }, t('unavailable'))
@@ -220,6 +239,7 @@ window.__ModuleLoader__.load({
           const accepted = await form.mutate([
             { op: 'set', path: ['maxInlineOutputBytes'], value: inlineBytes },
             { op: 'set', path: ['maxOutputFileBytes'], value: fileBytes },
+            { op: 'set', path: ['llmRiskReviewEnabled'], value: riskReviewEnabled },
           ], state.revision)
           setMessage(accepted ? 'saved' : 'saveFailed')
           setError(!accepted)
@@ -231,6 +251,7 @@ window.__ModuleLoader__.load({
         }
       }
       const disabled = !writable || saving || !valid
+      const reviewToggleDisabled = !writable || saving
       const field = (id, labelKey, hintKey, value, setValue, min, max) => h('div', { style: { display: 'grid', gap: 6 } },
         h('label', { htmlFor: id, style: { fontWeight: 600 } }, t(labelKey)),
         h('input', {
@@ -240,6 +261,17 @@ window.__ModuleLoader__.load({
           style: fieldStyle,
         }),
         h('small', { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t(hintKey)))
+      const riskReviewToggle = h('div', { style: { display: 'grid', gap: 6 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
+          h('span', { id: 'sudo-llm-risk-review-label', style: { fontWeight: 600 } }, t('riskReviewLabel')),
+          h('button', {
+            id: 'sudo-llm-risk-review', type: 'button', role: 'switch',
+            'aria-checked': riskReviewEnabled, 'aria-labelledby': 'sudo-llm-risk-review-label',
+            'aria-describedby': 'sudo-llm-risk-review-hint', disabled: reviewToggleDisabled,
+            onClick: () => { setRiskReviewEnabled(!riskReviewEnabled); setMessage(''); setError(false) },
+            style: actionStyle(reviewToggleDisabled),
+          }, riskReviewEnabled ? t('enabled') : t('disabled'))),
+        h('small', { id: 'sudo-llm-risk-review-hint', style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t('riskReviewHint')))
 
       return h('section', { style: { display: 'grid', gap: 16, maxWidth: 680, padding: '8px 0', color: 'var(--dsw-alias-label-primary)' } },
         h('div', { style: { display: 'grid', gap: 6 } },
@@ -247,6 +279,7 @@ window.__ModuleLoader__.load({
           h('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t('summary'))),
         field('sudo-inline-output-bytes', 'inlineLabel', 'inlineHint', inlineValue, setInlineValue, 1024, 1024 * 1024),
         field('sudo-output-file-bytes', 'fileLabel', 'fileHint', fileValue, setFileValue, 64 * 1024, 100 * 1024 * 1024),
+        riskReviewToggle,
         !valid ? h('p', { role: 'alert', style: { margin: 0, color: 'var(--dsw-alias-state-error-primary)' } }, t('invalid')) : null,
         !writable ? h('p', { role: 'status', style: { margin: 0, color: 'var(--dsw-alias-label-secondary)' } }, t('readOnly')) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' } },
