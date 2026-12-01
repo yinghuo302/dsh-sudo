@@ -437,6 +437,39 @@ test('rejected sudo password never dispatches the privileged command', async () 
   harness.cleanup()
 })
 
+test('browser GET without Origin can poll, while cross-site and originless mutations are rejected', async () => {
+  const harness = makeHarness()
+  const callId = 'call-browser-headers'
+  const execution = harness.tool.execute({ description: 'Show identity.', command: ['/usr/bin/id'] }, { callId, signal: new AbortController().signal })
+  await new Promise((resolve) => setImmediate(resolve))
+  for (const site of ['same-origin', undefined, 'none']) {
+    const req = request('GET', callId)
+    delete req.headers.origin
+    if (site === undefined) delete req.headers['sec-fetch-site']
+    else req.headers['sec-fetch-site'] = site
+    const res = responseCapture()
+    await harness.route.handler(req, res)
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(res.body).state, 'password')
+  }
+  for (const [method, site] of [['GET', 'cross-site'], ['GET', 'same-site'], ['POST', 'same-origin'], ['DELETE', 'same-origin']]) {
+    const req = request(method, callId, Buffer.from('test-secret'))
+    delete req.headers.origin
+    req.headers['sec-fetch-site'] = site
+    const res = responseCapture()
+    await harness.route.handler(req, res)
+    assert.equal(res.status, 403, `${method} ${site}`)
+  }
+  const crossOrigin = request('GET', callId)
+  crossOrigin.headers.origin = 'https://attacker.example'
+  const res = responseCapture()
+  await harness.route.handler(crossOrigin, res)
+  assert.equal(res.status, 403)
+  assert.equal(harness.spawns.length, 0)
+  harness.cleanup()
+  await assert.rejects(execution)
+})
+
 test('untrusted requests cannot poll, reject, or submit a pending password', async () => {
   const harness = makeHarness({ connectionAllowed: false })
   const callId = 'call-denied'

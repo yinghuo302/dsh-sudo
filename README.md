@@ -4,7 +4,7 @@ DeepSeek Harness 的 sudo 命令工具。每次调用要求命令说明、可选
 
 ## 安装
 
-使用 Harness Plugin Manager 安装当前目录 `dsh-sudo/`。插件没有安装脚本。
+在 Harness Plugin Manager 的安装输入框中使用 `github:yinghuo302/dsh-sudo`，或指定本地目录的绝对路径。插件没有安装脚本，依赖由包管理器安装，不需要预先在仓库中运行 `npm install`。GitHub 安装需要目标环境能通过 HTTPS 访问该仓库（私有仓库还需要 Git 凭据），并能从配置的 npm registry 下载 `@deepseek-ai/schemastery`。安装失败时请保留 Plugin Manager 返回的完整错误、失败阶段和 DSH/pnpm 版本；不要分享令牌或密码。克隆后本地安装能成功并不能证明 GitHub 网络或凭据可用。安装已有插件的新版本后按提示重启 Harness，刷新浏览器页面。
 
 ## 执行与授权
 

@@ -50,7 +50,14 @@ function json(res, status, value) {
 function sameOrigin(req) {
   const origin = req.headers.origin
   const host = req.headers.host
-  if (typeof origin !== 'string' || typeof host !== 'string') return false
+  if (typeof host !== 'string') return false
+  // Browsers normally omit Origin on same-origin GET requests. Authentication
+  // and the Host fence are checked separately before this read-only poll.
+  if (origin === undefined && req.method === 'GET') {
+    const site = req.headers['sec-fetch-site']
+    return site === undefined || site === 'same-origin' || site === 'none'
+  }
+  if (typeof origin !== 'string') return false
   try {
     const parsed = new URL(origin)
     return parsed.host === host && ['http:', 'https:'].includes(parsed.protocol)

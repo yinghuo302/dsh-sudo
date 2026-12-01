@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
             if (!stopped) {
               setStage(result.state || 'closed')
               setRiskReview(result.riskReview ?? null)
+              setMessage((previous) => previous === '无法连接已认证的 Host 通道。' || previous === 'Host 安全通道暂时不可用。' ? '' : previous)
             }
           } catch {
             if (!stopped) setMessage('Host 安全通道暂时不可用。')
