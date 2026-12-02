@@ -4,7 +4,7 @@ DeepSeek Harness 的 sudo 命令工具。每次调用要求命令说明、可选
 
 ## 安装
 
-在 Harness Plugin Manager 的安装输入框中使用 `github:yinghuo302/dsh-sudo`，或指定本地目录的绝对路径。插件没有安装脚本，依赖由包管理器安装，不需要预先在仓库中运行 `npm install`。GitHub 安装需要目标环境能通过 HTTPS 访问该仓库（私有仓库还需要 Git 凭据），并能从配置的 npm registry 下载 `@deepseek-ai/schemastery`。安装失败时请保留 Plugin Manager 返回的完整错误、失败阶段和 DSH/pnpm 版本；不要分享令牌或密码。克隆后本地安装能成功并不能证明 GitHub 网络或凭据可用。安装已有插件的新版本后按提示重启 Harness，刷新浏览器页面。
+在 Harness Plugin Manager 的安装输入框中使用 `github:yinghuo302/dsh-sudo`，或指定本地目录的绝对路径。插件本身是 JavaScript，不需要编译；`prepare` 仅检查 Host 和 Client 文件的语法。Git 安装时部分 pnpm / DSH 版本会要求批准运行该脚本；请先核实脚本，仅在信任来源时批准。pnpm 可能要求授权包含解析后提交哈希的完整 Git 依赖标识，仅批准包名可能不够；DSH 安装器是否支持该授权取决于版本。安装还需要能通过 HTTPS 访问 GitHub 仓库（私有仓库需要 Git 凭据），并从 npm registry 下载 `@deepseek-ai/schemastery`。安装失败时请保留 Plugin Manager 返回的完整错误、失败阶段和 DSH/pnpm 版本；不要分享令牌或密码。安装已有插件的新版本后按提示重启 Harness，刷新浏览器页面。
 
 ## 执行与授权
 
