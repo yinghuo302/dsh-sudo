@@ -6,7 +6,6 @@
   "description": "Sudo commands with required intent descriptions, LLM risk review and password confirmation for DeepSeek Harness",
   "main": "./index.js",
   "scripts": {
-    "prepare": "node --check index.js && node --check client.js",
     "test": "node --test tests/*.test.js"
   },
   "exports": { ".": "./index.js", "./client": "./client.js" },
