@@ -150,6 +150,7 @@ window.__ModuleLoader__.load({
     const SETTINGS_NS = 'sudo.settings'
     const DEFAULT_INLINE_OUTPUT_BYTES = 64 * 1024
     const DEFAULT_MAX_OUTPUT_FILE_BYTES = 20 * 1024 * 1024
+    const DEFAULT_PASSWORD_WAIT_MS = 3 * 60 * 1000
     const en = {
       title: 'Sudo settings',
       summary: 'Configure LLM command risk review and sudo output limits.',
@@ -157,6 +158,8 @@ window.__ModuleLoader__.load({
       inlineHint: 'Combined stdout and stderr. Range: 1,024–1,048,576 bytes. Default: 65,536 (64 KiB).',
       fileLabel: 'Attachment limit per stream (bytes)',
       fileHint: 'Applied separately to stdout and stderr. Range: 65,536–104,857,600 bytes. Must be at least the inline limit. Default: 20 MiB.',
+      passwordWaitLabel: 'Password entry timeout (milliseconds)',
+      passwordWaitHint: '0 waits indefinitely; otherwise use 1–86,400,000 ms. Cancellation and rejection still stop the request.',
       riskReviewLabel: 'LLM command risk review',
       riskReviewHint: 'Uses the active session model. The command, description, and working directory are sent to that provider; high-risk, denied, or failed reviews block sudo. This is a heuristic and the password is still required.',
       enabled: 'Enabled',
@@ -164,7 +167,7 @@ window.__ModuleLoader__.load({
       save: 'Save settings',
       saved: 'Output limits saved.',
       saveFailed: 'Could not save the settings. Check that this profile allows configuration changes.',
-      invalid: 'Enter whole-byte values within the displayed ranges; the attachment limit must be at least the inline limit.',
+      invalid: 'Enter whole numbers within the displayed ranges; the attachment limit must be at least the inline limit.',
       saving: 'Saving…',
       loading: 'Loading this plugin’s settings…',
       unavailable: 'Settings are unavailable in this connection.',
@@ -177,6 +180,8 @@ window.__ModuleLoader__.load({
       inlineHint: 'stdout 与 stderr 合计。范围：1,024–1,048,576 字节。默认：65,536（64 KiB）。',
       fileLabel: '每个输出流的附件上限（字节）',
       fileHint: '分别限制 stdout 和 stderr。范围：65,536–104,857,600 字节，且必须不小于内联上限。默认：20 MiB。',
+      passwordWaitLabel: '密码输入超时时间（毫秒）',
+      passwordWaitHint: '设为 0 表示永不超时；否则范围为 1–86,400,000 毫秒。取消或拒绝仍可结束请求。',
       riskReviewLabel: '启用 LLM 命令风险审查',
       riskReviewHint: '使用当前会话模型审查命令。命令参数、作用说明和工作目录会发送给该模型提供方；高风险、拒绝或审查失败都会阻止 sudo。此审查是启发式判断，仍需输入密码确认。',
       enabled: '已启用',
@@ -184,7 +189,7 @@ window.__ModuleLoader__.load({
       save: '保存设置',
       saved: '输出限制已保存。',
       saveFailed: '无法保存设置，请检查当前 profile 是否允许修改配置。',
-      invalid: '请输入范围内的整数；附件上限必须不小于内联上限。',
+      invalid: '请输入各字段范围内的整数；附件上限必须不小于内联上限。',
       saving: '正在保存…',
       loading: '正在加载插件设置…',
       unavailable: '当前连接无法读取插件设置。',
@@ -208,6 +213,7 @@ window.__ModuleLoader__.load({
       const values = state?.value || {}
       const [inlineValue, setInlineValue] = React.useState(String(values.maxInlineOutputBytes ?? DEFAULT_INLINE_OUTPUT_BYTES))
       const [fileValue, setFileValue] = React.useState(String(values.maxOutputFileBytes ?? DEFAULT_MAX_OUTPUT_FILE_BYTES))
+      const [passwordWaitValue, setPasswordWaitValue] = React.useState(String(values.passwordWaitMs ?? DEFAULT_PASSWORD_WAIT_MS))
       const [riskReviewEnabled, setRiskReviewEnabled] = React.useState(values.llmRiskReviewEnabled !== false)
       const [saving, setSaving] = React.useState(false)
       const [message, setMessage] = React.useState('')
@@ -217,8 +223,11 @@ window.__ModuleLoader__.load({
         if (state?.status !== 'ready') return
         setInlineValue(String(values.maxInlineOutputBytes ?? DEFAULT_INLINE_OUTPUT_BYTES))
         setFileValue(String(values.maxOutputFileBytes ?? DEFAULT_MAX_OUTPUT_FILE_BYTES))
-        setRiskReviewEnabled(values.llmRiskReviewEnabled !== false)
-      }, [state?.status, state?.revision, values.maxInlineOutputBytes, values.maxOutputFileBytes, values.llmRiskReviewEnabled])
+        setPasswordWaitValue(String(values.passwordWaitMs ?? DEFAULT_PASSWORD_WAIT_MS))
+      }, [state?.status, values.maxInlineOutputBytes, values.maxOutputFileBytes, values.passwordWaitMs])
+      React.useEffect(() => {
+        if (state?.status === 'ready') setRiskReviewEnabled(values.llmRiskReviewEnabled !== false)
+      }, [state?.status, values.llmRiskReviewEnabled])
 
       if (props.view === 'summary') return t('summary')
       if (!form || state?.status === 'unavailable') return h('p', { role: 'status' }, t('unavailable'))
@@ -226,7 +235,9 @@ window.__ModuleLoader__.load({
 
       const inlineBytes = Number(inlineValue)
       const fileBytes = Number(fileValue)
-      const valid = Number.isInteger(inlineBytes) && inlineBytes >= 1024 && inlineBytes <= 1024 * 1024
+      const passwordWaitMs = Number(passwordWaitValue)
+      const valid = passwordWaitValue.trim() !== '' && Number.isInteger(passwordWaitMs) && passwordWaitMs >= 0 && passwordWaitMs <= 86400000
+        && Number.isInteger(inlineBytes) && inlineBytes >= 1024 && inlineBytes <= 1024 * 1024
         && Number.isInteger(fileBytes) && fileBytes >= 64 * 1024 && fileBytes <= 100 * 1024 * 1024
         && fileBytes >= inlineBytes
       const writable = state.writable === true && Number.isInteger(state.revision)
@@ -240,11 +251,30 @@ window.__ModuleLoader__.load({
           const accepted = await form.mutate([
             { op: 'set', path: ['maxInlineOutputBytes'], value: inlineBytes },
             { op: 'set', path: ['maxOutputFileBytes'], value: fileBytes },
-            { op: 'set', path: ['llmRiskReviewEnabled'], value: riskReviewEnabled },
+            { op: 'set', path: ['passwordWaitMs'], value: passwordWaitMs },
           ], state.revision)
           setMessage(accepted ? 'saved' : 'saveFailed')
           setError(!accepted)
         } catch {
+          setMessage('saveFailed')
+          setError(true)
+        } finally {
+          setSaving(false)
+        }
+      }
+      async function toggleRiskReview() {
+        if (!writable || saving) return
+        const previous = riskReviewEnabled
+        const next = !previous
+        setRiskReviewEnabled(next)
+        setMessage('')
+        setError(false)
+        setSaving(true)
+        try {
+          const accepted = await form.mutate([{ op: 'set', path: ['llmRiskReviewEnabled'], value: next }], state.revision)
+          if (!accepted) { setRiskReviewEnabled(previous); setMessage('saveFailed'); setError(true) }
+        } catch {
+          setRiskReviewEnabled(previous)
           setMessage('saveFailed')
           setError(true)
         } finally {
@@ -269,7 +299,7 @@ window.__ModuleLoader__.load({
             id: 'sudo-llm-risk-review', type: 'button', role: 'switch',
             'aria-checked': riskReviewEnabled, 'aria-labelledby': 'sudo-llm-risk-review-label',
             'aria-describedby': 'sudo-llm-risk-review-hint', disabled: reviewToggleDisabled,
-            onClick: () => { setRiskReviewEnabled(!riskReviewEnabled); setMessage(''); setError(false) },
+            onClick: toggleRiskReview,
             style: actionStyle(reviewToggleDisabled),
           }, riskReviewEnabled ? t('enabled') : t('disabled'))),
         h('small', { id: 'sudo-llm-risk-review-hint', style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t('riskReviewHint')))
@@ -280,6 +310,7 @@ window.__ModuleLoader__.load({
           h('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } }, t('summary'))),
         field('sudo-inline-output-bytes', 'inlineLabel', 'inlineHint', inlineValue, setInlineValue, 1024, 1024 * 1024),
         field('sudo-output-file-bytes', 'fileLabel', 'fileHint', fileValue, setFileValue, 64 * 1024, 100 * 1024 * 1024),
+        field('sudo-password-wait-ms', 'passwordWaitLabel', 'passwordWaitHint', passwordWaitValue, setPasswordWaitValue, 0, 86400000),
         riskReviewToggle,
         !valid ? h('p', { role: 'alert', style: { margin: 0, color: 'var(--dsw-alias-state-error-primary)' } }, t('invalid')) : null,
         !writable ? h('p', { role: 'status', style: { margin: 0, color: 'var(--dsw-alias-label-secondary)' } }, t('readOnly')) : null,

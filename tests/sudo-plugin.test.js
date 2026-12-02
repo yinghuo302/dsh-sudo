@@ -100,9 +100,10 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
     effect(setup) { cleanup = setup() },
   }
   const volatile = (value) => ({ get: () => value })
+  const live = { passwordWaitMs: 10000, llmRiskReviewEnabled }
   apply(ctx, {
-    sudoPath: volatile('sudo'), cwd: volatile('/tmp'), timeoutMs: volatile(10000), passwordWaitMs: volatile(10000),
-    llmRiskReviewEnabled: volatile(llmRiskReviewEnabled),
+    sudoPath: volatile('sudo'), cwd: volatile('/tmp'), timeoutMs: volatile(10000), passwordWaitMs: { get: () => live.passwordWaitMs },
+    llmRiskReviewEnabled: { get: () => live.llmRiskReviewEnabled },
     maxInlineOutputBytes: volatile(maxInlineOutputBytes), maxOutputFileBytes: volatile(maxOutputFileBytes),
   })
   return {
@@ -113,6 +114,7 @@ function makeHarness({ connectionAllowed = true, passwordAccepted = true, legacy
     passwordBytes,
     savedFiles,
     reviewCalls,
+    live,
     get legacyConfig() { return currentLegacyConfig },
     cleanup,
   }
@@ -285,6 +287,38 @@ test('LLM high-risk denial blocks sudo; invalid or unavailable review fails clos
   assert.match(unavailableResult.riskReview.reason, /LLM service is unavailable/)
   assert.equal(unavailable.spawns.length, 0)
   unavailable.cleanup()
+})
+
+test('risk switch is read for each new call without re-registering the tool', async () => {
+  const harness = makeHarness({ llmRiskReviewEnabled: false })
+  const args = { description: 'Show identity.', command: ['/usr/bin/id'] }
+  const first = await executeWithPassword(harness, args, 'live-off')
+  assert.equal(first.riskReview.status, 'skipped')
+  harness.live.llmRiskReviewEnabled = true
+  const second = await executeWithPassword(harness, args, 'live-on', 'test-secret', testAgent())
+  assert.equal(second.riskReview.status, 'approved')
+  assert.equal(harness.reviewCalls.length, 1)
+  harness.cleanup()
+})
+
+test('password wait can time out or wait indefinitely until cancellation', async () => {
+  const harness = makeHarness()
+  assert.equal(harness.tool.timeoutMs, undefined)
+  harness.live.passwordWaitMs = 10
+  await assert.rejects(harness.tool.execute({ description: 'Show identity.', command: ['/usr/bin/id'] }, {
+    callId: 'wait-timeout', signal: new AbortController().signal,
+  }), /timed out/)
+  harness.live.passwordWaitMs = 0
+  const controller = new AbortController()
+  const pending = harness.tool.execute({ description: 'Show identity.', command: ['/usr/bin/id'] }, {
+    callId: 'wait-forever', signal: controller.signal,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal((await getState(harness, 'wait-forever')).state, 'password')
+  controller.abort()
+  await assert.rejects(pending, /cancelled/)
+  assert.equal(harness.spawns.length, 0)
+  harness.cleanup()
 })
 
 test('valid password runs the approved command directly and is never persisted or returned', async () => {

@@ -28,7 +28,7 @@ export const Config = z.object({
   sudoPath: z.string().default('sudo').volatile(),
   cwd: z.string().default(process.cwd()).volatile(),
   timeoutMs: z.number().step(1).min(1000).max(300000).default(120000).volatile(),
-  passwordWaitMs: z.number().step(1).min(10000).max(300000).default(DEFAULT_PASSWORD_WAIT_MS).volatile(),
+  passwordWaitMs: z.number().step(1).min(0).max(86400000).default(DEFAULT_PASSWORD_WAIT_MS).volatile(),
   llmRiskReviewEnabled: z.boolean().default(true).volatile(),
   maxInlineOutputBytes: z.number().step(1).min(1024).max(1024 * 1024).default(DEFAULT_INLINE_OUTPUT_BYTES).volatile(),
   maxOutputFileBytes: z.number().step(1).min(64 * 1024).max(100 * 1024 * 1024).default(DEFAULT_MAX_OUTPUT_FILE_BYTES).volatile(),
@@ -222,8 +222,6 @@ export function apply(ctx, config = {}) {
   const sudoPath = config.sudoPath.get()
   const defaultCwd = config.cwd.get() || process.cwd()
   const timeoutMs = config.timeoutMs.get()
-  const passwordWaitMs = config.passwordWaitMs.get()
-  const llmRiskReviewEnabled = config.llmRiskReviewEnabled.get()
   const maxInlineOutputBytes = config.maxInlineOutputBytes.get()
   const maxOutputFileBytes = config.maxOutputFileBytes.get()
   if (!sudoPath || sudoPath.includes('\0')) throw new Error('sudoPath is invalid')
@@ -345,7 +343,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function askForPassword(callId, entry, signal) {
+  function askForPassword(callId, entry, signal, passwordWaitMs) {
     entry.stage = 'password'
     return new Promise((resolve, reject) => {
       let settled = false
@@ -363,7 +361,9 @@ export function apply(ctx, config = {}) {
         error ? reject(error) : resolve(value)
       }
       const onAbort = () => finish(new Error('sudo request cancelled during password entry.'))
-      const timer = setTimeout(() => finish(new Error('sudo password entry timed out; nothing was executed.')), passwordWaitMs)
+      const timer = passwordWaitMs > 0
+        ? setTimeout(() => finish(new Error('sudo password entry timed out; nothing was executed.')), passwordWaitMs)
+        : undefined
       entry.resolve = (value) => finish(undefined, value)
       entry.reject = (error) => finish(error)
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -508,8 +508,9 @@ export function apply(ctx, config = {}) {
         ]
       },
     },
-    timeoutMs: timeoutMs + passwordWaitMs + (llmRiskReviewEnabled ? LLM_RISK_REVIEW_TIMEOUT_MS : 0),
     async execute(args, exec) {
+      const llmRiskReviewEnabled = config.llmRiskReviewEnabled.get()
+      const passwordWaitMs = config.passwordWaitMs.get()
       const argv = args.command
       if (!Array.isArray(argv) || argv.length === 0 || argv.some((part) => typeof part !== 'string' || part.includes('\0'))) {
         throw new Error('command must be a non-empty array of NUL-free strings')
@@ -548,13 +549,15 @@ export function apply(ctx, config = {}) {
           if (review.decision === 'deny') return blockedReviewResult(review, 'risk-denied')
           if (exec.signal?.aborted) throw new Error('sudo request cancelled after LLM risk review.')
         }
-        password = await askForPassword(exec.callId, entry, exec.signal)
+        password = await askForPassword(exec.callId, entry, exec.signal, passwordWaitMs)
         if (exec.signal?.aborted) throw new Error('sudo request cancelled before authentication.')
         entry.stage = 'executing'
         // `-k` tells sudo to ignore any cached timestamp and authenticate for
         // this invocation, so it cannot silently pass the supplied password
         // through to the privileged command's stdin.
-        const result = await runSudo(executable, ['-k', '-S', '-p', '', '--', ...argv], cwd, exec.signal, password)
+        const commandTimeout = AbortSignal.timeout(timeoutMs)
+        const commandSignal = exec.signal ? AbortSignal.any([exec.signal, commandTimeout]) : commandTimeout
+        const result = await runSudo(executable, ['-k', '-S', '-p', '', '--', ...argv], cwd, commandSignal, password)
         password = undefined
         return {
           outputMode: result.outputMode,

@@ -32,12 +32,12 @@ sudoers 的 `NOPASSWD` 或 `!authenticate` 规则仍由系统策略决定是否�
 
 ## 插件设置
 
-这些设置不包含密码。可在 Harness Web 的「Plugins/插件」页打开 `@local/dsh-sudo-approval` 对应条目的配置页，修改后点击“保存设置”；表单通过 Host 提供的配置表单保存到当前 profile，带有 revision 冲突保护并由 Loader 应用，无需重新安装：
+这些设置不包含密码。可在 Harness Web 的「Plugins/插件」页打开 `@local/dsh-sudo-approval` 配置页：LLM 审查开关点击后立即保存并作用于后续调用；密码等待时间与输出限制修改后点击“保存设置”。正在进行的调用使用开始时的设置。表单带有 revision 冲突保护：
 
 - `sudoPath`：sudo 可执行文件，默认 `sudo`。
 - `cwd`：默认工作目录；留空时使用 Host 进程的工作目录。
 - `timeoutMs`：命令超时，1,000–300,000 毫秒，默认 120,000。
-- `passwordWaitMs`：密码卡片等待时间，10,000–300,000 毫秒，默认 180,000。它只限制输入等待时间，不是 sudo 授权有效期。
+- `passwordWaitMs`：密码卡片等待时间，默认 180,000 毫秒；可设为 1–86,400,000 毫秒，设为 `0` 则不因插件计时而超时。取消调用、拒绝或插件卸载仍会结束等待；外部调用方的取消或超时也可能终止调用。这不是 sudo 授权有效期。
 - `llmRiskReviewEnabled`：是否使用当前会话模型审查命令风险，默认 `true`。审查失败时不会执行命令；关闭后仍要求每次输入密码。
 - `maxInlineOutputBytes`：stdout 与 stderr 合计的直接返回上限，1 KiB–1 MiB，默认 64 KiB。
 - `maxOutputFileBytes`：超限后每个输出流的文件上限，64 KiB–100 MiB，默认 20 MiB；必须不小于 `maxInlineOutputBytes`。超过时只交付保留的尾部，并明确标记截断。

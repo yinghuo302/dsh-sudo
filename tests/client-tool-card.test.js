@@ -127,7 +127,8 @@ test('Plugin settings save output caps and the LLM risk review switch with its r
   const riskSwitch = nodes.find((node) => node.props.id === 'sudo-llm-risk-review')
   assert.equal(riskSwitch.props.role, 'switch')
   assert.equal(riskSwitch.props['aria-checked'], true)
-  riskSwitch.props.onClick()
+  await riskSwitch.props.onClick()
+  nodes.find((node) => node.props.id === 'sudo-password-wait-ms').props.onChange({ target: { value: '0' } })
 
   react.reset()
   nodes = collect(settings({ view: 'page', form, t: injected.t }))
@@ -136,12 +137,28 @@ test('Plugin settings save output caps and the LLM risk review switch with its r
   await save.props.onClick()
   assert.deepEqual(writes, [{
     revision: 12,
+    ops: [{ op: 'set', path: ['llmRiskReviewEnabled'], value: false }],
+  }, {
+    revision: 12,
     ops: [
       { op: 'set', path: ['maxInlineOutputBytes'], value: 131072 },
       { op: 'set', path: ['maxOutputFileBytes'], value: 52428800 },
-      { op: 'set', path: ['llmRiskReviewEnabled'], value: false },
+      { op: 'set', path: ['passwordWaitMs'], value: 0 },
     ],
   }])
+})
+
+test('risk switch rolls back when immediate save fails', async () => {
+  const { slots, react, injected } = setupPlugin()
+  const settings = slots.find(({ options }) => options.name === 'plugins.row.config').component
+  const form = { state: { status: 'ready', value: { llmRiskReviewEnabled: true }, revision: 1, writable: true }, async mutate() { return false } }
+  react.reset(true)
+  let nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  await nodes.find((node) => node.props.id === 'sudo-llm-risk-review').props.onClick()
+  react.reset()
+  nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  assert.equal(nodes.find((node) => node.props.id === 'sudo-llm-risk-review').props['aria-checked'], true)
+  assert.ok(nodes.some((node) => node.props.role === 'alert' && node.children[0] === 'saveFailed'))
 })
 
 test('Plugin settings reject an attachment cap smaller than the inline cap', async () => {
