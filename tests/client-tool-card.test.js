@@ -101,6 +101,8 @@ test('Client registers the password confirmation and reject card plus a Plugin M
   assert.equal(settingsSlot.component({ view: 'summary', t: injected.t }), 'summary')
   assert.equal(localeCalls.length, 1)
   assert.deepEqual(Object.keys(localeCalls[0].dictionaries.en), Object.keys(localeCalls[0].dictionaries.zh))
+  assert.equal(localeCalls[0].dictionaries.zh.saved, '设置已保存。')
+  assert.equal(localeCalls[0].dictionaries.en.saved, 'Settings saved.')
 })
 
 test('Plugin settings save output caps and the LLM risk review switch with its revision', async () => {
@@ -120,10 +122,13 @@ test('Plugin settings save output caps and the LLM risk review switch with its r
 
   react.reset(true)
   let nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  assert.equal(nodes.find((node) => node.props.id === 'sudo-inline-output-bytes').props.value, '64')
+  assert.equal(nodes.find((node) => node.props.id === 'sudo-output-file-bytes').props.value, '20480')
+  assert.equal(nodes.find((node) => node.props.id === 'sudo-password-wait-ms').props.value, '180')
   nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-inline-output-bytes')
-    .props.onChange({ target: { value: '131072' } })
+    .props.onChange({ target: { value: '128' } })
   nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-output-file-bytes')
-    .props.onChange({ target: { value: '52428800' } })
+    .props.onChange({ target: { value: '51200' } })
   const riskSwitch = nodes.find((node) => node.props.id === 'sudo-llm-risk-review')
   assert.equal(riskSwitch.props.role, 'switch')
   assert.equal(riskSwitch.props['aria-checked'], true)
@@ -146,6 +151,41 @@ test('Plugin settings save output caps and the LLM risk review switch with its r
       { op: 'set', path: ['passwordWaitMs'], value: 0 },
     ],
   }])
+})
+
+test('fractional display units preserve existing byte and millisecond settings', async () => {
+  const { slots, react, injected } = setupPlugin()
+  const settings = slots.find(({ options }) => options.name === 'plugins.row.config').component
+  const writes = []
+  const form = { state: { status: 'ready', value: { maxInlineOutputBytes: 65537, maxOutputFileBytes: 20971521, passwordWaitMs: 1001 }, revision: 3, writable: true }, async mutate(ops) { writes.push(ops); return true } }
+  react.reset(true)
+  const nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  assert.equal(nodes.find((node) => node.props.id === 'sudo-inline-output-bytes').props.value, '64.0009765625')
+  assert.equal(nodes.find((node) => node.props.id === 'sudo-password-wait-ms').props.value, '1.001')
+  await nodes.find((node) => node.type === 'button' && node.children[0] === 'save').props.onClick()
+  assert.deepEqual(writes[0], [
+    { op: 'set', path: ['maxInlineOutputBytes'], value: 65537 },
+    { op: 'set', path: ['maxOutputFileBytes'], value: 20971521 },
+    { op: 'set', path: ['passwordWaitMs'], value: 1001 },
+  ])
+})
+
+test('fractional seconds are converted to milliseconds and invalid precision is rejected', async () => {
+  const { slots, react, injected } = setupPlugin()
+  const settings = slots.find(({ options }) => options.name === 'plugins.row.config').component
+  const writes = []
+  const form = { state: { status: 'ready', value: {}, revision: 1, writable: true }, async mutate(ops) { writes.push(ops); return true } }
+  react.reset(true)
+  let nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  nodes.find((node) => node.props.id === 'sudo-password-wait-ms').props.onChange({ target: { value: '1.5' } })
+  react.reset()
+  nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  await nodes.find((node) => node.type === 'button' && node.children[0] === 'save').props.onClick()
+  assert.equal(writes[0].find((op) => op.path[0] === 'passwordWaitMs').value, 1500)
+  nodes.find((node) => node.props.id === 'sudo-password-wait-ms').props.onChange({ target: { value: '0.0005' } })
+  react.reset()
+  nodes = collect(settings({ view: 'page', form, t: injected.t }))
+  assert.equal(nodes.find((node) => node.type === 'button' && node.children[0] === 'save').props.disabled, true)
 })
 
 test('risk switch rolls back when immediate save fails', async () => {
@@ -179,7 +219,7 @@ test('Plugin settings reject an attachment cap smaller than the inline cap', asy
   react.reset(true)
   let nodes = collect(settings({ view: 'page', form, t: injected.t }))
   nodes.find((node) => node.type === 'input' && node.props.id === 'sudo-output-file-bytes')
-    .props.onChange({ target: { value: '32768' } })
+    .props.onChange({ target: { value: '32' } })
   react.reset()
   nodes = collect(settings({ view: 'page', form, t: injected.t }))
   const save = nodes.find((node) => node.type === 'button' && node.children[0] === 'save')

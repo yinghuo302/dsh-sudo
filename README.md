@@ -32,7 +32,7 @@ sudoers 的 `NOPASSWD` 或 `!authenticate` 规则仍由系统策略决定是否�
 
 ## 插件设置
 
-这些设置不包含密码。可在 Harness Web 的「Plugins/插件」页打开 `@local/dsh-sudo-approval` 配置页：LLM 审查开关点击后立即保存并作用于后续调用；密码等待时间与输出限制修改后点击“保存设置”。正在进行的调用使用开始时的设置。表单带有 revision 冲突保护：
+这些设置不包含密码。可在 Harness Web 的「Plugins/插件」页打开 `@local/dsh-sudo-approval` 配置页：LLM 审查开关点击后立即保存并作用于后续调用；密码等待时间以秒、输出限制以 KiB 显示，修改后点击“保存设置”。底层配置字段仍以毫秒和字节保存，旧配置无需迁移。正在进行的调用使用开始时的设置。表单带有 revision 冲突保护：
 
 - `sudoPath`：sudo 可执行文件，默认 `sudo`。
 - `cwd`：默认工作目录；留空时使用 Host 进程的工作目录。
